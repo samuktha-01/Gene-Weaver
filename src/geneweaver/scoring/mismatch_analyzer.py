@@ -71,6 +71,10 @@ class MismatchAnalysis:
             raise ValueError(
                 f"Length of mismatch_positions ({len(self.mismatch_positions)}) must equal total_mismatches ({self.total_mismatches})"
             )
+        if len(set(self.mismatch_positions)) != len(self.mismatch_positions):
+            raise ValueError(
+                f"mismatch_positions contains duplicate positions: {self.mismatch_positions}"
+            )
         for pos in self.mismatch_positions:
             if pos < 1 or pos > self.spacer_length:
                 raise ValueError(

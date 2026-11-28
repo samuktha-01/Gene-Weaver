@@ -361,6 +361,8 @@ class HsuZhangScorer(BaseMismatchScorer):
     3. Positional penalty does not differentiate specific nucleotide substitution types
        (e.g., rG:dT wobble vs. purine-purine clash).
     4. Does not incorporate chromatin accessibility, DNA methylation, or secondary RNA structures.
+    5. Non-standard spacer lengths (len != 20 nt) or mismatch positions outside [1, 20] are explicitly
+       rejected, as the empirical weights and consecutive-gap model are solely calibrated for 20-nt SpCas9.
     """
 
     # Published empirical positional mismatch weight table (1-based positions 1 to 20)
@@ -401,7 +403,17 @@ class HsuZhangScorer(BaseMismatchScorer):
 
         Returns:
             Score between 0.0 and 100.0.
+
+        Raises:
+            ValueError: If spacer_length is not 20 or if any mismatch position
+                is outside the supported guide range [1, 20].
         """
+        if analysis.spacer_length != 20:
+            raise ValueError(
+                f"HsuZhangScorer only supports standard 20-nt spacer lengths (got spacer_length={analysis.spacer_length}). "
+                "The Hsu et al. (2013) empirical weights are strictly calibrated for 20-nt SpCas9 guides."
+            )
+
         n = analysis.total_mismatches
         if n == 0:
             return 100.0
@@ -412,12 +424,12 @@ class HsuZhangScorer(BaseMismatchScorer):
         pos_term = 1.0
         weights_len = len(self.POSITIONAL_WEIGHTS)
         for p in positions:
+            if p < 1 or p > weights_len:
+                raise ValueError(
+                    f"HsuZhangScorer received mismatch position {p} outside supported guide range [1, {weights_len}]."
+                )
             idx = p - 1  # convert 1-based position to 0-based index
-            if 0 <= idx < weights_len:
-                w = self.POSITIONAL_WEIGHTS[idx]
-            else:
-                # If position beyond 20 nt, use PAM-proximal weight as upper boundary
-                w = self.POSITIONAL_WEIGHTS[-1]
+            w = self.POSITIONAL_WEIGHTS[idx]
             pos_term *= (1.0 - w)
 
         # 2. Pairwise distance factor: T_dist (consecutive sorted mismatch gap convention)

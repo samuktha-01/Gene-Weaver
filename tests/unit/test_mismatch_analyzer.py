@@ -335,3 +335,49 @@ class TestValidationAndErrorHandling:
         analysis = default_analyzer.analyze_sequences(guide_seq=guide_rna, target_seq=target_dna)
         assert analysis.total_mismatches == 0
         assert analysis.is_exact_match is True
+
+
+class TestMismatchAnalysisDirectValidation:
+    """Tests direct invariant validation on MismatchAnalysis dataclass."""
+
+    def test_duplicate_mismatch_positions_raise_value_error(self):
+        """Duplicate mismatch positions are explicitly rejected with ValueError."""
+        with pytest.raises(ValueError, match="duplicate"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(5, 5),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=2,
+                non_seed_positions=(5, 5),
+                bitmask=1 << 4,
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_out_of_range_positions_raise_value_error(self):
+        """Positions < 1 or > spacer_length are rejected with ValueError."""
+        with pytest.raises(ValueError, match="out of range"):
+            MismatchAnalysis(
+                total_mismatches=1,
+                mismatch_positions=(0,),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=1,
+                non_seed_positions=(0,),
+                bitmask=0,
+                mismatch_details=(),
+                spacer_length=20,
+            )
+        with pytest.raises(ValueError, match="out of range"):
+            MismatchAnalysis(
+                total_mismatches=1,
+                mismatch_positions=(21,),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=1,
+                non_seed_positions=(21,),
+                bitmask=0,
+                mismatch_details=(),
+                spacer_length=20,
+            )
