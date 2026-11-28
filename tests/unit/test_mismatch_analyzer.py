@@ -381,3 +381,93 @@ class TestMismatchAnalysisDirectValidation:
                 mismatch_details=(),
                 spacer_length=20,
             )
+
+    def test_duplicate_seed_positions_raise_value_error(self):
+        """Duplicate positions in seed_positions are explicitly rejected with ValueError."""
+        with pytest.raises(ValueError, match="seed_positions contains duplicate"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(12, 13),
+                seed_mismatches=2,
+                seed_positions=(12, 12),
+                non_seed_mismatches=0,
+                non_seed_positions=(),
+                bitmask=(1 << 11) | (1 << 12),
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_duplicate_non_seed_positions_raise_value_error(self):
+        """Duplicate positions in non_seed_positions are explicitly rejected with ValueError."""
+        with pytest.raises(ValueError, match="non_seed_positions contains duplicate"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(3, 5),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=2,
+                non_seed_positions=(3, 3),
+                bitmask=(1 << 2) | (1 << 4),
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_seed_and_non_seed_overlap_raises_value_error(self):
+        """Overlapping positions between seed and non_seed subsets are rejected with ValueError."""
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(5, 12),
+                seed_mismatches=1,
+                seed_positions=(12,),
+                non_seed_mismatches=1,
+                non_seed_positions=(12,),
+                bitmask=(1 << 4) | (1 << 11),
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_union_mismatch_with_mismatch_positions_raises_value_error(self):
+        """Union of seed_positions and non_seed_positions must match mismatch_positions."""
+        with pytest.raises(ValueError, match="Union of seed_positions"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(3, 14),
+                seed_mismatches=1,
+                seed_positions=(15,),
+                non_seed_mismatches=1,
+                non_seed_positions=(3,),
+                bitmask=(1 << 2) | (1 << 13),
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_seed_count_mismatch_raises_value_error(self):
+        """Mismatch between len(seed_positions) and seed_mismatches raises ValueError."""
+        with pytest.raises(ValueError, match="Length of seed_positions"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(3, 14),
+                seed_mismatches=1,
+                seed_positions=(14, 15),
+                non_seed_mismatches=1,
+                non_seed_positions=(3,),
+                bitmask=(1 << 2) | (1 << 13),
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_non_seed_count_mismatch_raises_value_error(self):
+        """Mismatch between len(non_seed_positions) and non_seed_mismatches raises ValueError."""
+        with pytest.raises(ValueError, match="Length of non_seed_positions"):
+            MismatchAnalysis(
+                total_mismatches=2,
+                mismatch_positions=(3, 14),
+                seed_mismatches=1,
+                seed_positions=(14,),
+                non_seed_mismatches=1,
+                non_seed_positions=(),
+                bitmask=(1 << 2) | (1 << 13),
+                mismatch_details=(),
+                spacer_length=20,
+            )

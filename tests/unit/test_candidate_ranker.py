@@ -78,13 +78,17 @@ def make_scored_hit(
         target_sequence="A" * 20 + pam_sequence,
     )
 
+    non_seed_pos = tuple(range(1, 1 + mismatch_count - seed_mismatches))
+    seed_pos = tuple(range(11, 11 + seed_mismatches))
+    all_pos = tuple(sorted(non_seed_pos + seed_pos))
+
     analysis = MismatchAnalysis(
         total_mismatches=mismatch_count,
-        mismatch_positions=tuple(range(1, mismatch_count + 1)),
+        mismatch_positions=all_pos,
         seed_mismatches=seed_mismatches,
-        seed_positions=tuple(range(11, 11 + seed_mismatches)),
+        seed_positions=seed_pos,
         non_seed_mismatches=mismatch_count - seed_mismatches,
-        non_seed_positions=tuple(range(1, 1 + mismatch_count - seed_mismatches)),
+        non_seed_positions=non_seed_pos,
         bitmask=bitmask,
         mismatch_details=(),
         seed_start=11,

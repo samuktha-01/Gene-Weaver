@@ -81,6 +81,39 @@ class MismatchAnalysis:
                     f"Mismatch position {pos} out of range [1, {self.spacer_length}]"
                 )
 
+        # Invariants for seed_positions and non_seed_positions subsets:
+        if len(self.seed_positions) != self.seed_mismatches:
+            raise ValueError(
+                f"Length of seed_positions ({len(self.seed_positions)}) must equal seed_mismatches ({self.seed_mismatches})"
+            )
+        if len(self.non_seed_positions) != self.non_seed_mismatches:
+            raise ValueError(
+                f"Length of non_seed_positions ({len(self.non_seed_positions)}) must equal non_seed_mismatches ({self.non_seed_mismatches})"
+            )
+        if len(set(self.seed_positions)) != len(self.seed_positions):
+            raise ValueError(
+                f"seed_positions contains duplicate positions: {self.seed_positions}"
+            )
+        if len(set(self.non_seed_positions)) != len(self.non_seed_positions):
+            raise ValueError(
+                f"non_seed_positions contains duplicate positions: {self.non_seed_positions}"
+            )
+
+        seed_set = set(self.seed_positions)
+        non_seed_set = set(self.non_seed_positions)
+        overlap = seed_set & non_seed_set
+        if overlap:
+            raise ValueError(
+                f"seed_positions and non_seed_positions must be mutually exclusive; overlapping positions: {sorted(overlap)}"
+            )
+
+        mismatch_set = set(self.mismatch_positions)
+        if (seed_set | non_seed_set) != mismatch_set:
+            raise ValueError(
+                f"Union of seed_positions ({sorted(seed_set)}) and non_seed_positions ({sorted(non_seed_set)}) "
+                f"does not match mismatch_positions ({sorted(mismatch_set)})"
+            )
+
     @property
     def is_exact_match(self) -> bool:
         """True if the candidate protospacer has zero mismatches against the guide."""

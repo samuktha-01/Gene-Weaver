@@ -4,8 +4,9 @@ Provides modular mismatch scoring algorithms for evaluating relative off-target 
 and sequence similarity between CRISPR guide RNAs and aligned genomic candidate sites.
 
 Includes:
-1. HsuZhangScorer: Published empirical positional weight model for SpCas9 (Hsu et al., Nature
-   Biotechnology 2013).
+1. HsuZhangScorer: Published empirical 20-nt SpCas9 mismatch-scoring model (Hsu et al.,
+   Nature Biotechnology 2013). Evaluates sequence mismatch homology along the 20-nt spacer;
+   PAM recognition and compatibility are evaluated separately by the PAM evaluator.
 2. ExperimentalPositionalScorer: Configurable heuristic linear positional penalty model for
    testing, research, or baseline comparisons (explicitly unvalidated).
 3. BaseMismatchScorer: Abstract base protocol for extensible scoring model development.
@@ -311,7 +312,19 @@ class BaseMismatchScorer(ABC):
 
 
 class HsuZhangScorer(BaseMismatchScorer):
-    """Hsu-Zhang (2013) published empirical off-target scoring model for SpCas9.
+    """Empirical 20-nt SpCas9 mismatch-scoring model (Hsu et al., 2013).
+
+    Evaluates relative sequence mismatch tolerance between a 20-nt guide RNA spacer
+    and an aligned genomic protospacer for Streptococcus pyogenes Cas9 (SpCas9).
+
+    NOTE ON PAM HANDLING:
+    Mismatch scoring itself does NOT validate PAM sequences. PAM recognition, motif
+    matching (e.g. canonical 5'-NGG-3' vs alternate 5'-NAG-3'), and compatibility
+    are handled separately upstream by the PAM evaluator (PAMEvaluator). When scoring
+    a candidate hit (via score_candidate), PAM compatibility multipliers or filtering
+    policies from the PAM evaluation stage may scale or penalize the final score,
+    but score_mismatches computes purely the intrinsic sequence mismatch homology score
+    along the 20-nt spacer.
 
     Scientific Source:
     Hsu, P.D., Scott, D.A., Weinstein, J.A., Ran, F.A., Konermann, S., Agarwala, V.,
