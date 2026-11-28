@@ -272,6 +272,62 @@ class TestHsuZhangIndependentScientificVerification:
         score_2 = hsu_scorer.score_mismatches(analysis)
         assert score_1 == score_2
 
+    def test_duplicate_mismatch_positions_handled_safely(self, hsu_scorer: HsuZhangScorer):
+        """Duplicate mismatch positions are handled safely without mathematical error or crash."""
+        # Biological candidate alignments contain unique positions, but synthetic or mock
+        # inputs with duplicate positions must calculate safely without division-by-zero or crash.
+        # For positions (5, 5): W[5]=0.0 -> T_pos = 1.0; d_bar = (5 - 5)/1 = 0.0 -> T_dist = 1/5 = 0.2;
+        # T_count = 1/4 = 0.25 -> Score = 100 * 1.0 * 0.2 * 0.25 = 5.0.
+        analysis = make_analysis(total_mismatches=2, positions=(5, 5))
+        score = hsu_scorer.score_mismatches(analysis)
+        assert isinstance(score, float)
+        assert pytest.approx(score, rel=1e-4) == 5.0
+        assert 0.0 <= score <= 100.0
+
+    def test_invalid_mismatch_position_in_analysis_raises_value_error(self):
+        """MismatchAnalysis rejects positions outside [1, spacer_length] with ValueError."""
+        with pytest.raises(ValueError, match="out of range"):
+            MismatchAnalysis(
+                total_mismatches=1,
+                mismatch_positions=(0,),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=1,
+                non_seed_positions=(0,),
+                bitmask=0,
+                mismatch_details=(),
+                spacer_length=20,
+            )
+        with pytest.raises(ValueError, match="out of range"):
+            MismatchAnalysis(
+                total_mismatches=1,
+                mismatch_positions=(21,),
+                seed_mismatches=0,
+                seed_positions=(),
+                non_seed_mismatches=1,
+                non_seed_positions=(21,),
+                bitmask=0,
+                mismatch_details=(),
+                spacer_length=20,
+            )
+
+    def test_extended_guide_position_handled_safely_by_scorer(self, hsu_scorer: HsuZhangScorer):
+        """Positions beyond standard 20 nt use PAM-proximal weight boundary condition safely."""
+        analysis = MismatchAnalysis(
+            total_mismatches=1,
+            mismatch_positions=(21,),
+            seed_mismatches=0,
+            seed_positions=(),
+            non_seed_mismatches=1,
+            non_seed_positions=(21,),
+            bitmask=1 << 20,
+            mismatch_details=(),
+            spacer_length=21,
+        )
+        score = hsu_scorer.score_mismatches(analysis)
+        # Position 21 falls back to POSITIONAL_WEIGHTS[-1] = 0.583 -> 100 * (1 - 0.583) = 41.7
+        assert pytest.approx(score, rel=1e-3) == 41.70
+
 
 class TestExperimentalPositionalScoring:
     """Tests the heuristic linear ExperimentalPositionalScorer."""

@@ -1,6 +1,6 @@
 """CRISPR off-target mismatch scoring engine.
 
-Provides modular mismatch scoring algorithms for evaluating off-target cleavage probability
+Provides modular mismatch scoring algorithms for evaluating relative off-target activity
 and sequence similarity between CRISPR guide RNAs and aligned genomic candidate sites.
 
 Includes:
@@ -74,13 +74,12 @@ class ScoredCandidateHit:
     0.0 represents negligible predicted activity).
 
     SCIENTIFIC NOTE ON INTERPRETATION:
-    The candidate score is a HEURISTIC ESTIMATE of relative off-target cutting activity,
-    NOT a calibrated physical probability of DNA cleavage. For example, a candidate score
-    of 41.7 indicates the site has an estimated ~41.7% relative cutting efficiency compared
-    to the on-target locus; it does NOT mean a 41.7% probability of cleavage.
-    Furthermore, this candidate-level score (S_i) is distinct from the whole-guide aggregate
-    MIT specificity score (100 / (100 + sum S_i)), which scores the guide overall across
-    all off-target loci.
+    The candidate score is strictly a heuristic estimate of relative off-target activity
+    on a 0.0 to 100.0 scale relative to an on-target benchmark of 100.0. It is NOT a calibrated
+    probability of DNA cleavage, nor does it represent an empirical percentage or relative
+    cutting efficiency percentage. Furthermore, this candidate-level score (S_i) evaluates
+    an individual genomic locus and is distinct from the whole-guide aggregate MIT specificity
+    score (100 / (100 + sum S_i)), which summarizes overall guide specificity across all loci.
 
     Attributes:
         candidate: Underlying ValidatedCandidateHit or RawCandidateHit.
@@ -348,8 +347,9 @@ class HsuZhangScorer(BaseMismatchScorer):
        - Quadratic penalty on total mismatch count.
 
     Score Interpretation:
-    - The score is a heuristic estimate of relative off-target cutting activity relative to
-      an on-target benchmark of 100.0. It is NOT a calibrated probability of DNA cleavage.
+    - The candidate score is strictly a heuristic estimate of relative off-target activity
+      on a 0.0 to 100.0 scale relative to an on-target benchmark of 100.0. It is NOT a calibrated
+      probability of DNA cleavage, nor does it represent an empirical percentage.
     - Candidate score S_i evaluates an individual locus, distinct from the whole-guide
       MIT Specificity Score (100 / (100 + sum S_i)).
 
