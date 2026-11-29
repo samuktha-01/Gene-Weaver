@@ -196,7 +196,10 @@ class RunManifest:
 
         # Candidate summary counts
         if ranking_result is not None:
-            retained = getattr(ranking_result, "retained_count", len(ranking_result))
+            if hasattr(ranking_result, "retained_count"):
+                retained = ranking_result.retained_count
+            else:
+                retained = len(ranking_result)
         else:
             retained = getattr(statistics, "retained_candidates", 0)
         total_eval = getattr(statistics, "total_windows_evaluated", 0)

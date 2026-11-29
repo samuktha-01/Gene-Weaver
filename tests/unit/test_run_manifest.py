@@ -240,6 +240,31 @@ class TestRunManifestDataModel:
             loaded = json.load(handle)
         assert loaded["pipeline"]["status"] == "SUCCESS"
 
+    def test_ranking_result_without_len_supports_retained_count(self, sample_fasta: Path):
+        """Verifies ranking result with retained_count but no __len__ does not trigger eager evaluation TypeError."""
+        class RankingResultWithoutLen:
+            def __init__(self, count: int):
+                self.retained_count = count
+
+        guide = GuideTarget.from_string("GAGTCCGAGCAGAAGAAGAAAGG")
+        config = PipelineConfig(fasta_path=sample_fasta, guide_sequence="GAGTCCGAGCAGAAGAAGAA")
+        stats = PipelineStatistics()
+        ranking_result = RankingResultWithoutLen(count=42)
+
+        # Confirm the object does NOT implement __len__
+        assert not hasattr(ranking_result, "__len__")
+
+        manifest = RunManifest.create(
+            config=config,
+            guide_target=guide,
+            nuclease_config=SPCAS9,
+            statistics=stats,
+            ranking_result=ranking_result,
+            start_time_utc="2026-11-29T20:00:00Z",
+        )
+        m_dict = manifest.to_dict()
+        assert m_dict["results_summary"]["retained_candidates"] == 42
+
 
 class TestOptionalMetadataHandling:
     """Tests safe handling of omitted or missing optional parameters."""
