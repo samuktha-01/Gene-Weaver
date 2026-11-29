@@ -208,7 +208,11 @@ class TestRunManifestDataModel:
     def test_deterministic_json_serialization(self, sample_fasta: Path, tmp_path: Path):
         """Verifies deterministic serialization produces identical bytes across runs."""
         guide = GuideTarget.from_string("GAGTCCGAGCAGAAGAAGAAAGG")
-        config = PipelineConfig(fasta_path=sample_fasta, guide_sequence="GAGTCCGAGCAGAAGAAGAA")
+        config = PipelineConfig(
+            fasta_path=sample_fasta,
+            guide_sequence="GAGTCCGAGCAGAAGAAGAA",
+            output_manifest=tmp_path / "run_manifest.json",
+        )
         stats = PipelineStatistics()
         ranking_result = CandidateRankingResult(hits=(), total_candidates=0, retained_count=0, scoring_model="hsu_zhang")
 
@@ -220,6 +224,7 @@ class TestRunManifestDataModel:
             ranking_result=ranking_result,
             start_time_utc="2026-11-29T20:00:00Z",
             end_time_utc="2026-11-29T20:00:01Z",
+            manifest_path=config.output_manifest,
         )
 
         out1 = tmp_path / "manifest_1.json"
