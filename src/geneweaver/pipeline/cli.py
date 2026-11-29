@@ -64,6 +64,20 @@ Examples:
         default=None,
         help="Output destination path for structured JSON results file.",
     )
+    parser.add_argument(
+        "--output-manifest",
+        "--manifest",
+        type=str,
+        default=None,
+        help="Output destination path for reproducible run manifest JSON.",
+    )
+    parser.add_argument(
+        "--reference-genome",
+        "--build",
+        type=str,
+        default=None,
+        help="Explicit reference genome assembly build identifier (e.g. 'GRCh38', 'hg38', 'GRCh37').",
+    )
 
     # Alignment & Filter parameters
     parser.add_argument(
@@ -219,8 +233,10 @@ def main(args: Optional[List[str]] = None) -> int:
         target_chromosome=parsed.target_chr,
         target_start=parsed.target_start,
         target_strand=parsed.target_strand,
+        reference_genome_build=parsed.reference_genome,
         output_csv=parsed.output_csv,
         output_json=parsed.output_json,
+        output_manifest=parsed.output_manifest,
     )
 
     pipeline = CPUPipeline()
@@ -312,6 +328,8 @@ def main(args: Optional[List[str]] = None) -> int:
         print(f" [OK] Exported CSV results to:  {result.csv_path}")
     if result.json_path:
         print(f" [OK] Exported JSON report to: {result.json_path}")
+    if result.manifest_path:
+        print(f" [OK] Exported run manifest to: {result.manifest_path}")
 
     print()
     print("=" * 76)

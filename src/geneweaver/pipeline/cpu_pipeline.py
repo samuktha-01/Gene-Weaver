@@ -6,6 +6,8 @@ Hsu-Zhang empirical scoring, deterministic candidate ranking, and result export.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
 import time
@@ -21,6 +23,7 @@ from geneweaver.genomic_parser.fasta_reader import FastaReader
 from geneweaver.genomic_parser.records import FastaRecord
 from geneweaver.genomic_parser.validator import SequenceValidator
 from geneweaver.result_manager.exporter import ResultExporter
+from geneweaver.result_manager.manifest import RunManifest
 from geneweaver.scoring.candidate_ranker import (
     CandidateRanker,
     CandidateRankingResult,
@@ -85,8 +88,10 @@ class PipelineConfig:
     target_chromosome: Optional[str] = None
     target_start: Optional[int] = None
     target_strand: Optional[Union[str, Strand]] = None
+    reference_genome_build: Optional[str] = None
     output_csv: Optional[Union[Path, str]] = None
     output_json: Optional[Union[Path, str]] = None
+    output_manifest: Optional[Union[Path, str]] = None
 
     def __post_init__(self) -> None:
         """Validates configuration parameters."""
@@ -173,6 +178,8 @@ class PipelineResult:
     config: PipelineConfig
     csv_path: Optional[Path] = None
     json_path: Optional[Path] = None
+    manifest_path: Optional[Path] = None
+    manifest: Optional[Dict[str, Any]] = None
     guide_target: Optional[GuideTarget] = None
 
     @property
@@ -188,6 +195,19 @@ class PipelineResult:
         summary_data = self.statistics.to_dict()
         summary_data.update(self.ranking_result.summary())
         return summary_data
+
+    def export_manifest(self, output_path: Union[Path, str]) -> Path:
+        """Exports the run manifest to the designated file path deterministically."""
+        if not self.manifest:
+            raise ValueError("No manifest data available for export.")
+        out_p = Path(output_path).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(self.manifest)
+        if payload.get("outputs", {}).get("manifest_path") is None:
+            payload.setdefault("outputs", {})["manifest_path"] = str(out_p)
+        with open(out_p, mode="wt", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+        return out_p
 
 
 class CPUPipeline:
@@ -228,6 +248,7 @@ class CPUPipeline:
         """
         tracemalloc.start()
         start_time = time.perf_counter()
+        start_time_utc = datetime.now(timezone.utc).isoformat()
         stats = PipelineStatistics()
 
         def _report(msg: str, pct: float = 0.0) -> None:
@@ -395,6 +416,28 @@ class CPUPipeline:
                 fasta_records=fasta_records_map,
             )
 
+        # 7. Generate and export reproducible run manifest
+        end_time_utc = datetime.now(timezone.utc).isoformat()
+        manifest_obj = RunManifest.create(
+            config=config,
+            guide_target=guide_target,
+            nuclease_config=nuclease_cfg,
+            statistics=stats,
+            ranking_result=ranking_result,
+            start_time_utc=start_time_utc,
+            end_time_utc=end_time_utc,
+            duration_seconds=stats.elapsed_seconds,
+            status="SUCCESS",
+            csv_path=csv_path,
+            json_path=json_path,
+            manifest_path=config.output_manifest,
+        )
+
+        manifest_path = None
+        if config.output_manifest:
+            _report(f"Exporting reproducible run manifest to JSON: {config.output_manifest}", 98.0)
+            manifest_path = manifest_obj.export_json(config.output_manifest)
+
         _report("Pipeline execution complete.", 100.0)
 
         return PipelineResult(
@@ -403,6 +446,8 @@ class CPUPipeline:
             config=config,
             csv_path=csv_path,
             json_path=json_path,
+            manifest_path=manifest_path,
+            manifest=manifest_obj.to_dict(),
             guide_target=guide_target,
         )
 
