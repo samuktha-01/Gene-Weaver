@@ -8,6 +8,8 @@ from geneweaver.quality_control.models import QCStatus, SequenceQCResult
 def generate_qc_report(result: SequenceQCResult, width: int = 70) -> str:
     """Generates a human-readable text report for a single SequenceQCResult.
 
+    Guarantees no misleading PASS status when validation errors exist.
+
     Args:
         result: Evaluated SequenceQCResult instance.
         width: Formatted line width (default 70).
@@ -18,7 +20,18 @@ def generate_qc_report(result: SequenceQCResult, width: int = 70) -> str:
     bar_equal = "=" * width
     bar_dash = "-" * width
 
-    status_tag = f"[{result.status.value}]"
+    # Safeguard: if errors exist, report cannot display PASS or WARNING
+    status_val = QCStatus.FAIL.value if result.errors else result.status.value
+    status_tag = f"[{status_val}]"
+
+    len_div = result.length if result.length > 0 else 1
+    pct_a = (result.counts.a / len_div * 100.0) if result.length > 0 else 0.0
+    pct_t = (result.counts.t / len_div * 100.0) if result.length > 0 else 0.0
+    pct_g = (result.counts.g / len_div * 100.0) if result.length > 0 else 0.0
+    pct_c = (result.counts.c / len_div * 100.0) if result.length > 0 else 0.0
+    pct_n = (result.counts.n / len_div * 100.0) if result.length > 0 else 0.0
+    pct_other = (result.counts.other_ambiguous / len_div * 100.0) if result.length > 0 else 0.0
+    pct_invalid = (result.counts.invalid_count / len_div * 100.0) if result.length > 0 else 0.0
 
     lines = [
         bar_equal,
@@ -29,13 +42,13 @@ def generate_qc_report(result: SequenceQCResult, width: int = 70) -> str:
         f" Overall Status:        {status_tag}",
         bar_dash,
         " Nucleotide Composition:",
-        f"   Adenine (A):         {result.counts.a:>8,}  ({result.percentages.at_pct if result.length == 0 else (result.counts.a / result.length * 100):>6.2f}%)",
-        f"   Thymine (T):         {result.counts.t:>8,}  ({0.0 if result.length == 0 else (result.counts.t / result.length * 100):>6.2f}%)",
-        f"   Guanine (G):         {result.counts.g:>8,}  ({0.0 if result.length == 0 else (result.counts.g / result.length * 100):>6.2f}%)",
-        f"   Cytosine (C):        {result.counts.c:>8,}  ({0.0 if result.length == 0 else (result.counts.c / result.length * 100):>6.2f}%)",
-        f"   Ambiguous (N):       {result.counts.n:>8,}  ({result.percentages.n_pct:>6.2f}%)",
-        f"   Other IUPAC:         {result.counts.other_ambiguous:>8,}  ({0.0 if result.length == 0 else (result.counts.other_ambiguous / result.length * 100):>6.2f}%)",
-        f"   Invalid Characters:  {result.counts.invalid_count:>8,}  ({0.0 if result.length == 0 else (result.counts.invalid_count / result.length * 100):>6.2f}%)",
+        f"   Adenine (A):         {result.counts.a:>8,}  ({pct_a:>6.2f}%)",
+        f"   Thymine (T):         {result.counts.t:>8,}  ({pct_t:>6.2f}%)",
+        f"   Guanine (G):         {result.counts.g:>8,}  ({pct_g:>6.2f}%)",
+        f"   Cytosine (C):        {result.counts.c:>8,}  ({pct_c:>6.2f}%)",
+        f"   Ambiguous (N):       {result.counts.n:>8,}  ({pct_n:>6.2f}%)",
+        f"   Other IUPAC:         {result.counts.other_ambiguous:>8,}  ({pct_other:>6.2f}%)",
+        f"   Invalid Characters:  {result.counts.invalid_count:>8,}  ({pct_invalid:>6.2f}%)",
         bar_dash,
         " Key Metrics:",
         f"   GC Content:          {result.percentages.gc_pct:>6.2f}%",
@@ -104,9 +117,9 @@ def generate_batch_qc_report(
     bar_dash = "-" * width
 
     total_seqs = len(results)
-    pass_count = sum(1 for r in results if r.status == QCStatus.PASS)
-    warn_count = sum(1 for r in results if r.status == QCStatus.WARNING)
-    fail_count = sum(1 for r in results if r.status == QCStatus.FAIL)
+    pass_count = sum(1 for r in results if r.status == QCStatus.PASS and not r.errors)
+    warn_count = sum(1 for r in results if r.status == QCStatus.WARNING and not r.errors)
+    fail_count = sum(1 for r in results if r.status == QCStatus.FAIL or bool(r.errors))
     total_nt = sum(r.length for r in results)
 
     lines = [
@@ -123,7 +136,8 @@ def generate_batch_qc_report(
 
     for r in results:
         hp_str = f"{r.longest_homopolymer.length}x '{r.longest_homopolymer.nucleotide}'" if r.longest_homopolymer.length > 0 else "-"
-        status_tag = f"[{r.status.value}]"
+        effective_val = QCStatus.FAIL.value if r.errors else r.status.value
+        status_tag = f"[{effective_val}]"
         lines.append(
             f" {r.sequence_id[:20]:<20} | {r.length:>9,} | {r.percentages.gc_pct:>5.1f}% | {hp_str:>14} | {status_tag:>9}"
         )

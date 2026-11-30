@@ -67,7 +67,7 @@ class SequenceQC:
         percentages = self._calculate_percentages(counts, seq_len)
 
         # 3. Homopolymer analysis
-        longest_hp, hp_runs = self._find_homopolymers(normalized)
+        longest_hp, tied_hp, hp_runs = self._find_homopolymers(normalized)
 
         # 4. Sliding-window GC analysis
         sliding_gc = self._calculate_sliding_window_gc(
@@ -93,6 +93,7 @@ class SequenceQC:
             counts=counts,
             percentages=percentages,
             longest_homopolymer=longest_hp,
+            tied_longest_homopolymers=tuple(tied_hp),
             homopolymers=tuple(hp_runs),
             sliding_window_gc=sliding_gc,
             invalid_characters=invalid_chars,
@@ -175,40 +176,67 @@ class SequenceQC:
     def _calculate_percentages(counts: NucleotideCounts, total_len: int) -> CompositionPercentages:
         """Calculates relative nucleotide composition percentages.
 
+        Calculation Policy:
+        - Denominator is total sequence length (including canonical, ambiguous, and invalid bases).
+        - Ambiguous bases (e.g. N, R, Y) and invalid characters do not contribute to G or C counts,
+          conservatively lowering reported GC% and AT% rather than assuming canonical identity.
+        - Canonical GC percentage (canonical_gc_pct) is also computed strictly over canonical bases.
+
         Args:
             counts: Computed NucleotideCounts.
-            total_len: Total length of the sequence.
+            total_len: Total length of the sequence in nucleotides.
 
         Returns:
             CompositionPercentages instance.
         """
         if total_len == 0:
-            return CompositionPercentages(gc_pct=0.0, at_pct=0.0, ambiguous_pct=0.0, n_pct=0.0)
+            return CompositionPercentages(
+                gc_pct=0.0,
+                at_pct=0.0,
+                ambiguous_pct=0.0,
+                n_pct=0.0,
+                canonical_gc_pct=0.0,
+            )
 
         gc_pct = ((counts.g + counts.c) / total_len) * 100.0
         at_pct = ((counts.a + counts.t) / total_len) * 100.0
         ambiguous_pct = ((counts.n + counts.other_ambiguous) / total_len) * 100.0
         n_pct = (counts.n / total_len) * 100.0
 
+        canonical_total = counts.canonical_count
+        canonical_gc = (
+            ((counts.g + counts.c) / canonical_total * 100.0)
+            if canonical_total > 0
+            else 0.0
+        )
+
         return CompositionPercentages(
             gc_pct=round(gc_pct, 2),
             at_pct=round(at_pct, 2),
             ambiguous_pct=round(ambiguous_pct, 2),
             n_pct=round(n_pct, 2),
+            canonical_gc_pct=round(canonical_gc, 2),
         )
 
-    def _find_homopolymers(self, sequence: str) -> Tuple[HomopolymerRun, List[HomopolymerRun]]:
+    def _find_homopolymers(
+        self, sequence: str
+    ) -> Tuple[HomopolymerRun, List[HomopolymerRun], List[HomopolymerRun]]:
         """Identifies consecutive homopolymer runs in the sequence.
+
+        Deterministic tie-breaking:
+        When multiple distinct homopolymer runs share the maximum length,
+        `longest_run` represents the first occurrence in 5'-to-3' sequence order.
+        All tied maximum runs are recorded in `tied_runs`.
 
         Args:
             sequence: Normalized nucleotide sequence.
 
         Returns:
-            Tuple of (longest_run, list_of_runs_exceeding_threshold).
+            Tuple of (longest_run, tied_longest_runs, runs_exceeding_threshold).
         """
         if not sequence:
             empty_run = HomopolymerRun(nucleotide="", length=0, start_position=0)
-            return empty_run, []
+            return empty_run, [empty_run], []
 
         pos = 0
         all_runs: List[HomopolymerRun] = []
@@ -219,12 +247,14 @@ class SequenceQC:
             pos += length
 
         longest_run = max(all_runs, key=lambda r: r.length)
+        max_len = longest_run.length
+        tied_runs = [r for r in all_runs if r.length == max_len] if max_len > 0 else [longest_run]
 
         # Collect homopolymers meeting or exceeding threshold
         threshold = self.config.max_homopolymer_length
         significant_runs = [r for r in all_runs if r.length >= threshold]
 
-        return longest_run, significant_runs
+        return longest_run, tied_runs, significant_runs
 
     @staticmethod
     def _calculate_sliding_window_gc(
@@ -233,6 +263,12 @@ class SequenceQC:
         step: int,
     ) -> SlidingWindowGC:
         """Computes localized GC content across sliding windows.
+
+        Uses an O(N) rolling window count when step == 1 to minimize memory allocations
+        and optimize performance on large genomic sequences.
+
+        Ambiguous bases (N, IUPAC) and invalid characters in a window do not count as
+        G or C, consistent with the global GC% calculation.
 
         Args:
             sequence: Normalized nucleotide sequence.
@@ -254,7 +290,7 @@ class SequenceQC:
             )
 
         if seq_len < window_size:
-            # Fall back to evaluating whole sequence as a single window
+            # Fall back to evaluating whole sequence as a single window safely
             gc_count = sequence.count("G") + sequence.count("C")
             gc_pct = round((gc_count / seq_len) * 100.0, 2)
             return SlidingWindowGC(
@@ -266,15 +302,40 @@ class SequenceQC:
                 mean_gc=gc_pct,
             )
 
-        window_values: List[float] = []
-        for i in range(0, seq_len - window_size + 1, step):
-            sub = sequence[i : i + window_size]
-            gc_count = sub.count("G") + sub.count("C")
-            window_values.append(round((gc_count / window_size) * 100.0, 2))
+        # Optimized rolling window for step == 1
+        if step == 1:
+            gc_count = sequence[:window_size].count("G") + sequence[:window_size].count("C")
+            first_val = round((gc_count / window_size) * 100.0, 2)
+            window_values = [first_val]
+            min_gc = first_val
+            max_gc = first_val
+            sum_gc = first_val
 
-        min_gc = min(window_values)
-        max_gc = max(window_values)
-        mean_gc = round(sum(window_values) / len(window_values), 2)
+            for i in range(1, seq_len - window_size + 1):
+                left_char = sequence[i - 1]
+                right_char = sequence[i + window_size - 1]
+                if left_char == "G" or left_char == "C":
+                    gc_count -= 1
+                if right_char == "G" or right_char == "C":
+                    gc_count += 1
+                val = round((gc_count / window_size) * 100.0, 2)
+                window_values.append(val)
+                if val < min_gc:
+                    min_gc = val
+                if val > max_gc:
+                    max_gc = val
+                sum_gc += val
+
+            mean_gc = round(sum_gc / len(window_values), 2)
+        else:
+            window_values = []
+            for i in range(0, seq_len - window_size + 1, step):
+                sub = sequence[i : i + window_size]
+                gc_count = sub.count("G") + sub.count("C")
+                window_values.append(round((gc_count / window_size) * 100.0, 2))
+            min_gc = min(window_values)
+            max_gc = max(window_values)
+            mean_gc = round(sum(window_values) / len(window_values), 2)
 
         return SlidingWindowGC(
             window_size=window_size,

@@ -149,6 +149,64 @@ class TestHomopolymerRuns:
         assert any("homopolymer" in w.lower() for w in result.warnings)
         assert any("gc" in w.lower() for w in result.warnings)
 
+    def test_all_t_sequence(self):
+        """Homopolymeric all-T sequence produces 100% AT, 0% GC, and homopolymer alert."""
+        seq = "T" * 35
+        qc = SequenceQC()
+        result = qc.analyze_sequence(seq, sequence_id="all_t")
+
+        assert result.length == 35
+        assert result.counts.t == 35
+        assert result.percentages.at_pct == 100.0
+        assert result.percentages.gc_pct == 0.0
+
+        # Longest homopolymer
+        assert result.longest_homopolymer.nucleotide == "T"
+        assert result.longest_homopolymer.length == 35
+        assert result.longest_homopolymer.start_position == 0
+
+        assert result.status == QCStatus.WARNING
+        assert any("homopolymer" in w.lower() for w in result.warnings)
+        assert any("gc" in w.lower() for w in result.warnings)
+
+    def test_all_c_sequence(self):
+        """Homopolymeric all-C sequence produces 100% GC, 0% AT, and homopolymer alert."""
+        seq = "C" * 45
+        qc = SequenceQC()
+        result = qc.analyze_sequence(seq, sequence_id="all_c")
+
+        assert result.length == 45
+        assert result.counts.c == 45
+        assert result.percentages.gc_pct == 100.0
+        assert result.percentages.at_pct == 0.0
+
+        # Longest homopolymer
+        assert result.longest_homopolymer.nucleotide == "C"
+        assert result.longest_homopolymer.length == 45
+        assert result.longest_homopolymer.start_position == 0
+
+        assert result.status == QCStatus.WARNING
+        assert any("homopolymer" in w.lower() for w in result.warnings)
+        assert any("gc" in w.lower() for w in result.warnings)
+
+    def test_multiple_homopolymers_equal_length_tie_breaking(self):
+        """When multiple homopolymers share max length, first in sequence is primary and all are in tied_longest."""
+        # 10 'A's followed by 10 'G's
+        seq = ("A" * 10) + ("G" * 10)
+        qc = SequenceQC()
+        result = qc.analyze_sequence(seq, sequence_id="tied_runs")
+
+        assert result.longest_homopolymer.length == 10
+        assert result.longest_homopolymer.nucleotide == "A"
+        assert result.longest_homopolymer.start_position == 0
+
+        # Both tied runs are recorded in tied_longest_homopolymers
+        assert len(result.tied_longest_homopolymers) == 2
+        assert result.tied_longest_homopolymers[0].nucleotide == "A"
+        assert result.tied_longest_homopolymers[0].start_position == 0
+        assert result.tied_longest_homopolymers[1].nucleotide == "G"
+        assert result.tied_longest_homopolymers[1].start_position == 10
+
     def test_multiple_homopolymers_longest_identified(self):
         """Correctly identifies the longest homopolymer and its exact offset among multiple runs."""
         # AA (2) + GGG (3) + CCCCCCC (7 at pos 5) + TT (2)
@@ -267,6 +325,25 @@ class TestPercentageCalculations:
         assert result.percentages.ambiguous_pct == 33.33
         assert result.percentages.n_pct == 33.33
 
+    def test_percentage_denominator_is_total_length(self):
+        """Verifies denominator policy: total sequence length is the denominator for all composition %."""
+        # 2 GC bases (1 G, 1 C), 2 AT bases (1 A, 1 T), 6 N bases -> total length 10
+        seq = "GCAT" + "NNNNNN"
+        qc = SequenceQC()
+        result = qc.analyze_sequence(seq)
+
+        # Denominator is 10:
+        # GC% = 2 / 10 = 20.0%
+        # AT% = 2 / 10 = 20.0%
+        # Ambiguous% = 6 / 10 = 60.0%
+        assert result.percentages.gc_pct == 20.0
+        assert result.percentages.at_pct == 20.0
+        assert result.percentages.ambiguous_pct == 60.0
+        assert result.percentages.n_pct == 60.0
+
+        # Canonical GC% strictly among canonical bases (2 GC / 4 canonical = 50.0%)
+        assert result.percentages.canonical_gc_pct == 50.0
+
 
 class TestSlidingWindowGC:
     """Tests sliding-window GC content computation across configurable parameters."""
@@ -312,6 +389,47 @@ class TestSlidingWindowGC:
         assert sw.min_gc == 50.0
         assert sw.max_gc == 50.0
         assert sw.mean_gc == 50.0
+
+    def test_window_size_equal_to_sequence_length(self):
+        """Window size exactly equal to sequence length evaluates exactly 1 window."""
+        seq = "ACGTACGT"  # 8 nt
+        config = QCConfig(window_size=8)
+        qc = SequenceQC(config=config)
+        result = qc.analyze_sequence(seq)
+
+        sw = result.sliding_window_gc
+        assert sw.total_windows == 1
+        assert sw.min_gc == 50.0
+        assert sw.max_gc == 50.0
+        assert sw.mean_gc == 50.0
+
+    def test_window_size_one_evaluates_individual_bases(self):
+        """Window size of 1 evaluates every base independently (0% for AT, 100% for GC)."""
+        seq = "ACGT"  # 4 nt, window_size 1
+        config = QCConfig(window_size=1)
+        qc = SequenceQC(config=config)
+        result = qc.analyze_sequence(seq)
+
+        sw = result.sliding_window_gc
+        assert sw.total_windows == 4
+        # A=0, C=100, G=100, T=0
+        assert sw.window_values == (0.0, 100.0, 100.0, 0.0)
+        assert sw.min_gc == 0.0
+        assert sw.max_gc == 100.0
+        assert sw.mean_gc == 50.0
+
+    def test_window_size_greater_than_sequence_length_safe_fallback(self):
+        """Window size larger than sequence length safely evaluates entire sequence."""
+        seq = "GGCC"  # 4 nt, window_size 100
+        config = QCConfig(window_size=100)
+        qc = SequenceQC(config=config)
+        result = qc.analyze_sequence(seq)
+
+        sw = result.sliding_window_gc
+        assert sw.total_windows == 1
+        assert sw.min_gc == 100.0
+        assert sw.max_gc == 100.0
+        assert sw.mean_gc == 100.0
 
 
 class TestLengthBoundaries:
@@ -457,3 +575,48 @@ class TestFastaIntegration:
         assert results[0].status == QCStatus.PASS
         assert results[1].sequence_id == "seq2"
         assert results[1].status == QCStatus.WARNING
+
+
+class TestLargeSequenceHandling:
+    """Tests QC analysis performance and memory efficiency on large genomic sequences."""
+
+    def test_large_sequence_100k_nt_performance_and_accuracy(self):
+        """Processes 100,000 nt sequence rapidly and computes accurate composition metrics."""
+        # 100,000 nt sequence (25,000 repetitions of 'ACGT')
+        block = "ACGT" * 25_000
+        qc = SequenceQC(config=QCConfig(window_size=100, window_step=1))
+        result = qc.analyze_sequence(block, sequence_id="chr1_large_100k")
+
+        assert result.length == 100_000
+        assert result.counts.a == 25_000
+        assert result.counts.t == 25_000
+        assert result.counts.g == 25_000
+        assert result.counts.c == 25_000
+        assert result.counts.canonical_count == 100_000
+        assert result.percentages.gc_pct == 50.0
+        assert result.percentages.at_pct == 50.0
+
+        # Homopolymer should be 1
+        assert result.longest_homopolymer.length == 1
+
+        # Sliding window GC should have (100000 - 100 + 1) = 99,901 windows
+        assert result.sliding_window_gc.total_windows == 99_901
+        assert result.sliding_window_gc.min_gc == 50.0
+        assert result.sliding_window_gc.max_gc == 50.0
+        assert result.sliding_window_gc.mean_gc == 50.0
+        assert result.status == QCStatus.PASS
+
+    def test_large_sequence_homopolymer_and_gc_consistency(self):
+        """Detects long homopolymer embedded in a large sequence without performance degradation."""
+        # 50,000 nt balanced + 20 'A' homopolymer + 50,000 nt balanced
+        seq = ("ACGT" * 12_500) + ("A" * 20) + ("ACGT" * 12_500)
+        qc = SequenceQC()
+        result = qc.analyze_sequence(seq, sequence_id="chr_hp_embedded")
+
+        assert result.length == 100_020
+        assert result.longest_homopolymer.nucleotide == "A"
+        # "ACGT" ends with T, followed by 20 A's, followed by "ACGT" which starts with A -> 21 consecutive A's!
+        assert result.longest_homopolymer.length == 21
+        assert result.longest_homopolymer.start_position == 50_000
+        assert result.status == QCStatus.WARNING
+        assert any("homopolymer" in w.lower() for w in result.warnings)

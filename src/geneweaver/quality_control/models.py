@@ -105,26 +105,46 @@ class NucleotideCounts:
 class CompositionPercentages:
     """Relative composition percentages of sequence content (0.0 - 100.0).
 
+    Calculation Methodology & Denominator Policy:
+    All percentages (gc_pct, at_pct, ambiguous_pct, n_pct) use the TOTAL SEQUENCE LENGTH
+    as their denominator:
+      - gc_pct = (G + C) / total_length * 100.0
+      - at_pct = (A + T) / total_length * 100.0
+      - ambiguous_pct = (N + other_IUPAC) / total_length * 100.0
+      - n_pct = N / total_length * 100.0
+
+    Scientific Rationale:
+    Ambiguous nucleotides (e.g. N, R, Y, etc.) and invalid non-nucleotide characters
+    are intentionally retained in the total length denominator, but do NOT increment
+    canonical G or C counts. This ensures ambiguous base calls conservatively lower
+    the reported GC% and AT% rather than inflating them by assuming canonical identity.
+    If total_length == 0, all percentages evaluate safely to 0.0%.
+
     Attributes:
-        gc_pct: Percentage of Guanine and Cytosine bases.
-        at_pct: Percentage of Adenine and Thymine bases.
-        ambiguous_pct: Percentage of all ambiguous IUPAC bases.
-        n_pct: Percentage of undetermined N bases specifically.
+        gc_pct: Percentage of Guanine and Cytosine bases relative to total sequence length.
+        at_pct: Percentage of Adenine and Thymine bases relative to total sequence length.
+        ambiguous_pct: Percentage of all ambiguous IUPAC bases relative to total sequence length.
+        n_pct: Percentage of undetermined N bases specifically relative to total sequence length.
+        canonical_gc_pct: Optional GC percentage computed strictly over canonical bases (A+T+G+C).
     """
 
     gc_pct: float
     at_pct: float
     ambiguous_pct: float
     n_pct: float
+    canonical_gc_pct: Optional[float] = None
 
-    def to_dict(self) -> Dict[str, float]:
+    def to_dict(self) -> Dict[str, Any]:
         """Serializes composition percentages."""
-        return {
+        data: Dict[str, Any] = {
             "gc_pct": round(self.gc_pct, 2),
             "at_pct": round(self.at_pct, 2),
             "ambiguous_pct": round(self.ambiguous_pct, 2),
             "n_pct": round(self.n_pct, 2),
         }
+        if self.canonical_gc_pct is not None:
+            data["canonical_gc_pct"] = round(self.canonical_gc_pct, 2)
+        return data
 
 
 @dataclass(frozen=True)
@@ -224,6 +244,7 @@ class SequenceQCResult:
         counts: Detailed counts of all nucleotide categories.
         percentages: Global composition percentages.
         longest_homopolymer: Longest homopolymer run identified in the sequence.
+        tied_longest_homopolymers: Tuple of all homopolymer runs that tie for maximum length.
         homopolymers: Significant homopolymer runs detected.
         sliding_window_gc: Localized GC variations across sliding windows.
         invalid_characters: List of invalid non-nucleotide characters detected.
@@ -237,8 +258,13 @@ class SequenceQCResult:
     counts: NucleotideCounts
     percentages: CompositionPercentages
     longest_homopolymer: HomopolymerRun
-    homopolymers: Tuple[HomopolymerRun, ...]
-    sliding_window_gc: SlidingWindowGC
+    homopolymers: Tuple[HomopolymerRun, ...] = ()
+    tied_longest_homopolymers: Tuple[HomopolymerRun, ...] = ()
+    sliding_window_gc: SlidingWindowGC = field(
+        default_factory=lambda: SlidingWindowGC(
+            window_size=0, step=0, window_values=(), min_gc=0.0, max_gc=0.0, mean_gc=0.0
+        )
+    )
     invalid_characters: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
@@ -251,7 +277,7 @@ class SequenceQCResult:
     @property
     def is_clean_pass(self) -> bool:
         """Returns True if the sequence passed without any warnings or errors."""
-        return self.status == QCStatus.PASS
+        return self.status == QCStatus.PASS and len(self.errors) == 0 and len(self.warnings) == 0
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializes the complete QC result into a structured dictionary."""
@@ -263,6 +289,7 @@ class SequenceQCResult:
             "counts": self.counts.to_dict(),
             "percentages": self.percentages.to_dict(),
             "longest_homopolymer": self.longest_homopolymer.to_dict(),
+            "tied_longest_homopolymers": [r.to_dict() for r in self.tied_longest_homopolymers],
             "sliding_window_gc": self.sliding_window_gc.to_dict(),
             "invalid_characters": list(self.invalid_characters),
             "warnings": list(self.warnings),
