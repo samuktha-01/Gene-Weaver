@@ -392,11 +392,21 @@ class TestCPUAlignerValidationAndTypes:
 
     def test_invalid_genomic_sequence_raises_sequence_error(self, aligner: CPUAligner, guide_20: str):
         chunker = GenomicChunker(chunk_size=100, halo_size=22)
-        # Sequence with ambiguous 'N'
+        # Sequence with non-IUPAC invalid character 'X'
+        chunk = chunker.chunk("ACGTACGTXXXXACGTACGT", chromosome="chr1")[0]
+
+        with pytest.raises(InvalidSequenceError, match="Unsupported or invalid nucleotide character"):
+            aligner.align(chunk, guide=guide_20)
+
+    def test_strict_mode_rejects_ambiguous_n_when_allow_ambiguity_false(
+        self, aligner: CPUAligner, guide_20: str
+    ):
+        chunker = GenomicChunker(chunk_size=100, halo_size=22)
         chunk = chunker.chunk("ACGTACGTNNNNACGTACGT", chromosome="chr1")[0]
+        strict_cfg = AlignmentConfig(allow_ambiguity=False)
 
         with pytest.raises(InvalidSequenceError, match="Unsupported or ambiguous nucleotide character"):
-            aligner.align(chunk, guide=guide_20)
+            aligner.align(chunk, guide=guide_20, config=strict_cfg)
 
     def test_invalid_numpy_genomic_array_raises_sequence_error(self, aligner: CPUAligner, guide_20: str):
         # NumPy array with values > 3 and not valid ASCII
@@ -514,3 +524,136 @@ class TestCPUAlignerDeterministicAndBatching:
             assert h_s.global_start == h_l.global_start
             assert h_s.mismatch_count == h_l.mismatch_count
             assert h_s.mismatch_bitmask == h_l.mismatch_bitmask
+
+
+class TestAmbiguousNucleotideHandling:
+    """Tests safe handling and exclusion policy for IUPAC ambiguous nucleotides (N, R, Y, etc.)."""
+
+    def test_poly_n_and_all_ambiguous_regions_return_zero_hits(self, aligner: CPUAligner):
+        """All-N and mixed IUPAC regions produce 0 hits and never silently map to A/C/G/T."""
+        poly_a_guide = "AAAAAAAAAAAAAAAAAAAA"
+        chunker = GenomicChunker(chunk_size=100, halo_size=22)
+
+        for ambig_seq in ("N" * 80, "R" * 80, "Y" * 80, "RYSWKMBDHVN" * 8):
+            chunk = chunker.chunk(ambig_seq, chromosome="chrAmbig")[0]
+            cfg = AlignmentConfig(max_mismatches=4, search_reverse_strand=True)
+            result = aligner.align(chunk, guide=poly_a_guide, config=cfg)
+            assert result.hit_count == 0
+            assert result.hits == []
+            assert result.total_windows_evaluated == len(ambig_seq) - 20 + 1
+
+    @pytest.mark.parametrize("ambig_base", ["N", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V"])
+    def test_window_overlapping_ambiguous_spacer_or_pam_excluded(
+        self, aligner: CPUAligner, guide_20: str, ambig_base: str
+    ):
+        """Candidate windows overlapping ambiguous IUPAC bases in spacer or PAM are excluded."""
+        from geneweaver.alignment.reverse_complement import reverse_complement
+
+        chunker = GenomicChunker(chunk_size=200, halo_size=22)
+        cfg = AlignmentConfig(max_mismatches=4, search_reverse_strand=True)
+
+        # 1. Single ambiguous nucleotide inside 20-nt spacer (forward)
+        spacer_ambig = guide_20[:7] + ambig_base + guide_20[8:] + "AGG"
+        seq_spacer = "T" * 10 + spacer_ambig + "T" * 10
+        res_spacer = aligner.align(chunker.chunk(seq_spacer)[0], guide=guide_20, config=cfg)
+        assert res_spacer.hit_count == 0
+
+        # 2. Ambiguous nucleotide inside 3-nt PAM (forward)
+        pam_ambig = guide_20 + ambig_base + "GG"
+        seq_pam = "T" * 10 + pam_ambig + "T" * 10
+        res_pam = aligner.align(chunker.chunk(seq_pam)[0], guide=guide_20, config=cfg)
+        assert res_pam.hit_count == 0
+
+        # 3. Single ambiguous nucleotide on reverse strand spacer
+        rev_spacer = reverse_complement(guide_20[:5]) + ambig_base + reverse_complement(guide_20[6:])
+        seq_rev = "A" * 10 + "CCA" + rev_spacer + "A" * 10
+        res_rev = aligner.align(chunker.chunk(seq_rev)[0], guide=guide_20, config=cfg)
+        assert res_rev.hit_count == 0
+
+    def test_valid_targets_flanked_by_ambiguous_bases_preserved_both_strands(
+        self, aligner: CPUAligner, guide_20: str
+    ):
+        """Canonical ACGT hits immediately flanked by N/R/Y retain exact coordinates on both strands."""
+        from geneweaver.alignment.reverse_complement import reverse_complement
+
+        rc_target = reverse_complement(guide_20 + "TGG")  # CCA + rc(guide_20)
+        # Flank directly with N, R, Y right up to 1-bp boundaries
+        seq = "NNNNNNNNNN" + guide_20 + "AGG" + "RYSWKM" + rc_target + "YYYYYYYYYY"
+        chunker = GenomicChunker(chunk_size=200, halo_size=22)
+        chunk = chunker.chunk(seq, chromosome="chr1")[0]
+
+        result = aligner.align(chunk, guide=guide_20, config=AlignmentConfig(max_mismatches=2))
+        assert result.hit_count == 2
+
+        fwd_hit, rev_hit = result.hits[0], result.hits[1]
+        # Forward target at [10, 33)
+        assert fwd_hit.strand == Strand.FORWARD
+        assert fwd_hit.global_start == 10
+        assert fwd_hit.global_end == 33
+        assert fwd_hit.genomic_position == 11
+        assert fwd_hit.target_sequence == guide_20 + "AGG"
+        assert fwd_hit.pam_sequence == "AGG"
+
+        # Reverse target starts at 10 + 23 + 6 = 39 -> [39, 62)
+        assert rev_hit.strand == Strand.REVERSE
+        assert rev_hit.global_start == 39
+        assert rev_hit.global_end == 62
+        assert rev_hit.genomic_position == 40
+        assert rev_hit.target_sequence == guide_20 + "TGG"
+        assert rev_hit.pam_sequence == "TGG"
+
+    def test_chunk_boundary_with_ambiguous_regions(self, aligner: CPUAligner, guide_20: str):
+        """Chunk-boundary deduplication and coordinate mapping remain exact with N/R/Y present."""
+        from geneweaver.alignment.reverse_complement import reverse_complement
+
+        # Total 240 bp partitioned at chunk_size=100, halo=22:
+        # - Clean forward target straddling chunk 0->1 boundary at [90, 113)
+        # - Ambiguous-spacer target straddling chunk 1->2 boundary at [188, 211) (must be excluded)
+        # - Clean reverse target inside chunk 2 at [215, 238) surrounded by N/Y
+        chars = ["N"] * 250
+        fwd_23 = guide_20 + "CGG"
+        for i, b in enumerate(fwd_23):
+            chars[90 + i] = b
+
+        ambig_23 = guide_20[:10] + "R" + guide_20[11:] + "AGG"
+        for i, b in enumerate(ambig_23):
+            chars[188 + i] = b
+
+        rc_23 = reverse_complement(guide_20 + "AGG")
+        for i, b in enumerate(rc_23):
+            chars[215 + i] = b
+
+        seq = "".join(chars)
+        chunker = GenomicChunker(chunk_size=100, halo_size=22)
+        chunks = chunker.chunk(seq, chromosome="chrBoundary")
+        assert len(chunks) == 3
+
+        results = aligner.align_chunks(chunks, guide=guide_20, config=AlignmentConfig(max_mismatches=4))
+        all_hits = [h for r in results for h in r.hits]
+
+        assert len(all_hits) == 2
+        assert all_hits[0].strand == Strand.FORWARD
+        assert all_hits[0].global_start == 90
+        assert all_hits[0].global_end == 113
+        assert all_hits[1].strand == Strand.REVERSE
+        assert all_hits[1].global_start == 215
+        assert all_hits[1].global_end == 238
+
+    def test_ordinary_acgt_results_unchanged(self, aligner: CPUAligner, guide_20: str):
+        """Alignment on pure ACGT sequences gives bit-for-bit identical results in both modes."""
+        from geneweaver.alignment.reverse_complement import reverse_complement
+
+        mut = guide_20[:3] + ("A" if guide_20[3] != "A" else "C") + guide_20[4:]
+        seq = "C" * 20 + guide_20 + "AGG" + "T" * 15 + mut + "TGG" + "G" * 15 + reverse_complement(guide_20 + "CGG") + "A" * 10
+        chunker = GenomicChunker(chunk_size=70, halo_size=22)
+        chunks = chunker.chunk(seq, chromosome="chrACGT")
+
+        cfg_allow = AlignmentConfig(max_mismatches=3, allow_ambiguity=True)
+        cfg_strict = AlignmentConfig(max_mismatches=3, allow_ambiguity=False)
+
+        res_allow = [h for r in aligner.align_chunks(chunks, guide=guide_20, config=cfg_allow) for h in r.hits]
+        res_strict = [h for r in aligner.align_chunks(chunks, guide=guide_20, config=cfg_strict) for h in r.hits]
+
+        assert len(res_allow) == len(res_strict) == 3
+        for h1, h2 in zip(res_allow, res_strict):
+            assert h1 == h2

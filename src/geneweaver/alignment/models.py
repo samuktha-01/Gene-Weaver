@@ -192,6 +192,10 @@ class AlignmentConfig:
         canonical_pam_only: If True, only matches canonical 'NGG' PAM. If False, also allows 'NAG' and 'NGA'.
         search_reverse_strand: If True, evaluates both Forward (+) and Reverse Complement (-) strands.
         batch_size: Processing window batch size for vectorized or GPU chunk operations.
+        allow_ambiguity: If True (default), valid IUPAC ambiguous genomic nucleotides
+            (N, R, Y, S, W, K, M, B, D, H, V) are permitted in genomic chunks without converting them
+            to canonical bases; any candidate window overlapping an ambiguous base is excluded.
+            If False, any non-ACGTU character raises InvalidSequenceError.
     """
 
     max_mismatches: int = 4
@@ -200,6 +204,7 @@ class AlignmentConfig:
     canonical_pam_only: bool = False
     search_reverse_strand: bool = True
     batch_size: int = 65536
+    allow_ambiguity: bool = True
 
     def __post_init__(self) -> None:
         if self.max_mismatches < 0 or self.max_mismatches > 20:

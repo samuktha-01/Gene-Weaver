@@ -196,6 +196,101 @@ class TestCPUPipelineSynthetic:
             pipeline = CPUPipeline()
             pipeline.run(config)
 
+    def test_pipeline_handles_n_r_y_and_mixed_iupac_regions_end_to_end(
+        self, tmp_path: Path, tmp_output_dir: Path
+    ):
+        """Pipeline handles FASTA records containing N, R, Y, and mixed IUPAC codes without crashing."""
+        from geneweaver.alignment.reverse_complement import reverse_complement
+
+        spacer = "GAGTCCGAGCAGAAGAAGAA"
+        rc_site = reverse_complement(spacer + "CGG")
+        ambig_spacer_decoy = spacer[:8] + "R" + spacer[9:] + "AGG"
+        ambig_pam_decoy = spacer + "NGG"
+
+        seq = (
+            "N" * 40
+            + spacer + "AGG"
+            + "RYSWKMBDHVN" * 3
+            + ambig_spacer_decoy
+            + "YYYYYYYYYY"
+            + ambig_pam_decoy
+            + "RRRRRRRRRR"
+            + rc_site
+            + "NNNNNNNNNN"
+        )
+        fasta_file = tmp_path / "ambiguous_ref.fa"
+        fasta_file.write_text(f">chr1_ambig Synthetic ambiguous FASTA\n{seq}\n", encoding="utf-8")
+
+        csv_out = tmp_output_dir / "ambig_hits.csv"
+        json_out = tmp_output_dir / "ambig_report.json"
+        manifest_out = tmp_output_dir / "ambig_manifest.json"
+
+        config = PipelineConfig(
+            fasta_path=fasta_file,
+            guide_sequence=spacer,
+            max_mismatches=4,
+            chunk_size=80,
+            halo_size=22,
+            search_reverse_strand=True,
+            output_csv=csv_out,
+            output_json=json_out,
+            output_manifest=manifest_out,
+        )
+
+        pipeline = CPUPipeline()
+        result = pipeline.run(config)
+
+        # Should detect only the 2 canonical unambiguous targets (fwd at 40, rev at exact offset)
+        assert len(result) == 2
+        assert result.statistics.retained_candidates == 2
+        strands = {h.strand for h in result.hits}
+        assert strands == {Strand.FORWARD, Strand.REVERSE}
+        for hit in result.hits:
+            assert hit.score == 100.0
+            assert hit.is_canonical_pam is True
+
+        # Exact offsets verification
+        fwd_hit = next(h for h in result.hits if h.strand == Strand.FORWARD)
+        rev_hit = next(h for h in result.hits if h.strand == Strand.REVERSE)
+        assert fwd_hit.protospacer_start == 40
+        assert fwd_hit.pam_start == 60
+        expected_rev_start = 40 + 23 + 33 + 23 + 10 + 23 + 10  # 162 -> [162, 185)
+        assert rev_hit.candidate.global_start == expected_rev_start
+        assert rev_hit.pam_start == expected_rev_start
+        assert rev_hit.protospacer_start == expected_rev_start + 3
+
+        assert csv_out.exists()
+        assert json_out.exists()
+        assert manifest_out.exists()
+
+    def test_pipeline_all_ambiguous_fasta_completes_gracefully(self, tmp_path: Path):
+        """FASTA containing only N and IUPAC ambiguity codes completes with zero candidates."""
+        fasta_file = tmp_path / "all_ambig.fa"
+        fasta_file.write_text(">chrN\n" + ("NRYSWKMBDHV" * 15) + "\n", encoding="utf-8")
+
+        config = PipelineConfig(
+            fasta_path=fasta_file,
+            guide_sequence="GAGTCCGAGCAGAAGAAGAA",
+            max_mismatches=4,
+        )
+        result = CPUPipeline().run(config)
+        assert len(result) == 0
+        assert result.statistics.retained_candidates == 0
+        assert result.statistics.raw_candidates_detected == 0
+
+    def test_pipeline_strict_reject_ambiguity_option(self, tmp_path: Path):
+        """Setting allow_ambiguity=False rejects ambiguous nucleotides at FASTA ingestion."""
+        fasta_file = tmp_path / "has_n.fa"
+        fasta_file.write_text(">chrN\nACGTACGTNNNNACGT\n", encoding="utf-8")
+
+        config = PipelineConfig(
+            fasta_path=fasta_file,
+            guide_sequence="GAGTCCGAGCAGAAGAAGAA",
+            allow_ambiguity=False,
+        )
+        with pytest.raises(InvalidSequenceError):
+            CPUPipeline().run(config)
+
 
 @pytest.fixture(scope="module")
 def real_dataset_path() -> Path:

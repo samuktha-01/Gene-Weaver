@@ -79,6 +79,7 @@ class PipelineConfig:
     min_score: Optional[float] = None
     canonical_pam_only: bool = False
     search_reverse_strand: bool = True
+    allow_ambiguity: bool = True
     chunk_size: int = 10_000_000
     halo_size: int = 22
     batch_size: int = 100_000
@@ -265,11 +266,16 @@ class CPUPipeline:
 
         align_config = AlignmentConfig(
             max_mismatches=config.max_mismatches,
-            seed_max_mismatches=config.max_seed_mismatches or config.max_mismatches,
+            seed_max_mismatches=(
+                config.max_seed_mismatches
+                if config.max_seed_mismatches is not None
+                else config.max_mismatches
+            ),
             seed_length=10,
             canonical_pam_only=config.canonical_pam_only,
             search_reverse_strand=config.search_reverse_strand,
             batch_size=config.batch_size,
+            allow_ambiguity=config.allow_ambiguity,
         )
 
         pam_validator = PAMValidator(config=nuclease_cfg)
@@ -292,7 +298,7 @@ class CPUPipeline:
             top_k=config.top_k,
         )
 
-        reader = FastaReader(file_path=fasta_path)
+        reader = FastaReader(file_path=fasta_path, allow_ambiguity=config.allow_ambiguity)
         chunker = GenomicChunker(chunk_size=config.chunk_size, halo_size=config.halo_size)
 
         all_scored_hits: List[ScoredCandidateHit] = []
