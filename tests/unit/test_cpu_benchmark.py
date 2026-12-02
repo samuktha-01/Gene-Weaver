@@ -250,3 +250,173 @@ class TestBenchmarkRunner:
         assert "chunk_size_bp" in rows[0]
         assert "median_total_time_s" in rows[0]
         assert "correctness_verified" in rows[0]
+
+
+class TestPipelineProfilerAmbiguityAndSeedConfig:
+    """Verifies PipelineProfiler consistency with CPUAligner on N/R/Y sequences and seed=0."""
+
+    def test_profiler_handles_n_r_y_ambiguous_fasta_consistently_with_pipeline(self, tmp_path):
+        """Profiler excludes N/R/Y windows and matches CPUPipeline candidate results identically."""
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.alignment.reverse_complement import reverse_complement
+        from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+        guide = "GCTTATCCAGTCTGCTACGC"
+        rc_target = reverse_complement(guide + "CGG")
+        ambig_spacer = guide[:5] + "R" + guide[6:] + "AGG"
+        ambig_pam = guide + "NGG"
+
+        seq = (
+            "N" * 30
+            + guide + "AGG"
+            + "RYRYRYRYRY"
+            + ambig_spacer
+            + "YYYYYYYYYY"
+            + ambig_pam
+            + "RRRRRRRRRR"
+            + rc_target
+            + "N" * 30
+        )
+        fasta_path = tmp_path / "ambig_bench.fa"
+        fasta_path.write_text(f">chr1_ambig_bench\n{seq}\n", encoding="utf-8")
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence=guide,
+            max_mismatches=4,
+            chunk_size=70,
+            halo_size=22,
+            search_reverse_strand=True,
+        )
+
+        profiler = PipelineProfiler()
+        prof_res = profiler.profile_run(cfg)
+        pipe_res = CPUPipeline().run(cfg)
+
+        assert prof_res.counts.retained_candidates == len(pipe_res) == 2
+        assert prof_res.counts.on_target_candidates == pipe_res.statistics.on_target_candidates
+        assert prof_res.counts.pam_compatible_candidates == pipe_res.statistics.pam_compatible_candidates
+        assert prof_res.timings.total_execution_s > 0.0
+
+        # Cross-chunk benchmark matrix on N/R/Y FASTA passes correctness verification
+        runner = CPUBenchmarkRunner()
+        report = runner.run_benchmark_matrix(
+            fasta_path=fasta_path,
+            guide_sequence=guide,
+            chunk_sizes=[60, 120],
+            mismatch_thresholds=[4],
+            iterations=2,
+            warmup_runs=1,
+            dataset_name="ambig_nry",
+        )
+        assert len(report.aggregated_results) == 2
+        assert all(agg.correctness_verified for agg in report.aggregated_results)
+        assert all(agg.counts.retained_candidates == 2 for agg in report.aggregated_results)
+
+    def test_profiler_all_ambiguous_fasta_completes_with_zero_hits(self, tmp_path):
+        """All-N/R/Y FASTA completes cleanly in PipelineProfiler with 0 candidates."""
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.pipeline.cpu_pipeline import PipelineConfig
+
+        fasta_path = tmp_path / "all_ambig_bench.fa"
+        fasta_path.write_text(">chrN\n" + ("NRY" * 40) + "\n", encoding="utf-8")
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence="GCTTATCCAGTCTGCTACGC",
+            max_mismatches=4,
+        )
+        prof_res = PipelineProfiler().profile_run(cfg)
+        assert prof_res.counts.retained_candidates == 0
+        assert prof_res.counts.raw_candidates == 0
+
+    def test_profiler_strict_reject_ambiguity_when_false(self, tmp_path):
+        """PipelineProfiler enforces allow_ambiguity=False cleanly."""
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.genomic_parser.exceptions import InvalidSequenceError
+        from geneweaver.pipeline.cpu_pipeline import PipelineConfig
+
+        fasta_path = tmp_path / "strict_ambig.fa"
+        fasta_path.write_text(">chrStrict\nACGTACGTNNNNACGT\n", encoding="utf-8")
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence="GCTTATCCAGTCTGCTACGC",
+            allow_ambiguity=False,
+        )
+        with pytest.raises(InvalidSequenceError):
+            PipelineProfiler().profile_run(cfg)
+
+    def test_profiler_preserves_zero_max_seed_mismatches(self, tmp_path):
+        """Regression test verifying max_seed_mismatches=0 is preserved (not coerced via truthiness)."""
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+        guide = "GCTTATCCAGTCTGCTACGC"
+        # 1. Exact match (0 seed MM, 0 distal MM)
+        site_exact = guide + "AGG"
+        # 2. Distal-only mismatch at pos 3 (0 seed MM, 1 distal MM)
+        site_distal = guide[:2] + ("A" if guide[2] != "A" else "C") + guide[3:] + "TGG"
+        # 3. Seed mismatch at pos 15 (1 seed MM, 0 distal MM) -> MUST be filtered when max_seed_mismatches=0
+        site_seed = guide[:14] + ("A" if guide[14] != "A" else "C") + guide[15:] + "CGG"
+
+        seq = ("A" * 20) + site_exact + ("T" * 20) + site_distal + ("C" * 20) + site_seed + ("G" * 20)
+        fasta_path = tmp_path / "seed_zero.fa"
+        fasta_path.write_text(f">chrSeedZero\n{seq}\n", encoding="utf-8")
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence=guide,
+            max_mismatches=4,
+            max_seed_mismatches=0,
+        )
+
+        profiler = PipelineProfiler()
+        observed_seed_limits = []
+        orig_scan = profiler.aligner._scan_single_strand
+
+        def spy_scan(*args, **kwargs):
+            observed_seed_limits.append(kwargs["effective_config"].seed_max_mismatches)
+            return orig_scan(*args, **kwargs)
+
+        profiler.aligner._scan_single_strand = spy_scan
+        prof_res = profiler.profile_run(cfg)
+        pipe_res = CPUPipeline().run(cfg)
+
+        assert observed_seed_limits and all(lim == 0 for lim in observed_seed_limits)
+        assert prof_res.counts.retained_candidates == len(pipe_res) == 2
+        assert all(hit.seed_mismatches == 0 for hit in pipe_res.hits)
+
+    def test_ordinary_acgt_profiler_results_match_pipeline(self, tmp_path):
+        """Confirms ordinary pure-ACGT sequences yield identical benchmark signatures and counts."""
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+        fasta_path = tmp_path / "acgt_parity.fa"
+        guide = "GCTTATCCAGTCTGCTACGC"
+        SyntheticGenomicGenerator.create_benchmark_fasta(
+            output_path=fasta_path,
+            length_bp=60_000,
+            guide_spacer=guide,
+            seed=99,
+        )
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence=guide,
+            max_mismatches=4,
+            max_seed_mismatches=2,
+            chunk_size=25_000,
+            halo_size=22,
+        )
+        prof_res = PipelineProfiler().profile_run(cfg)
+        pipe_res = CPUPipeline().run(cfg)
+
+        assert prof_res.counts.retained_candidates == len(pipe_res)
+        assert prof_res.counts.on_target_candidates == pipe_res.statistics.on_target_candidates
+        assert prof_res.counts.pam_compatible_candidates == pipe_res.statistics.pam_compatible_candidates
+        expected_sigs = tuple(
+            f"{h.chromosome}:{h.strand.sign}:{h.protospacer_start}:{h.pam_sequence}:{h.mismatch_count}:{h.score:.2f}"
+            for h in pipe_res.hits[:25]
+        )
+        assert prof_res.candidate_signatures == expected_sigs

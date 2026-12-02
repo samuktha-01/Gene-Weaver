@@ -21,7 +21,6 @@ from benchmarks.models import (
 from benchmarks.system_profiler import MemoryTracker, SystemProfiler
 from geneweaver.alignment.cpu_aligner import CPUAligner
 from geneweaver.alignment.models import AlignmentConfig, GuideTarget, Strand
-from geneweaver.alignment.reverse_complement import reverse_complement
 from geneweaver.genomic_parser.fasta_reader import FastaReader
 from geneweaver.genomic_parser.records import FastaRecord
 from geneweaver.genomic_parser.validator import SequenceValidator
@@ -94,11 +93,16 @@ class PipelineProfiler:
 
         align_config = AlignmentConfig(
             max_mismatches=config.max_mismatches,
-            seed_max_mismatches=config.max_seed_mismatches or config.max_mismatches,
+            seed_max_mismatches=(
+                config.max_seed_mismatches
+                if config.max_seed_mismatches is not None
+                else config.max_mismatches
+            ),
             seed_length=10,
             canonical_pam_only=config.canonical_pam_only,
             search_reverse_strand=config.search_reverse_strand,
             batch_size=config.batch_size,
+            allow_ambiguity=config.allow_ambiguity,
         )
 
         pam_validator = PAMValidator(config=nuclease_cfg)
@@ -122,7 +126,7 @@ class PipelineProfiler:
         )
 
         chunker = GenomicChunker(chunk_size=config.chunk_size, halo_size=config.halo_size)
-        reader = FastaReader(file_path=fasta_path)
+        reader = FastaReader(file_path=fasta_path, allow_ambiguity=config.allow_ambiguity)
 
         all_scored_hits: List[ScoredCandidateHit] = []
         fasta_records_map: Dict[str, FastaRecord] = {}
@@ -153,11 +157,17 @@ class PipelineProfiler:
                 counts["total_chunks"] += len(chunks)
 
                 for chunk in chunks:
-                    # Resolve sequence
-                    seq_2bit, seq_str = self.aligner._resolve_chunk_sequence(chunk.sequence_data)
+                    # Resolve sequence and IUPAC ambiguity mask using CPUAligner policy
+                    seq_2bit, seq_str, ambig_mask = self.aligner._resolve_chunk_sequence_and_mask(
+                        chunk.sequence_data,
+                        allow_ambiguity=align_config.allow_ambiguity,
+                    )
                     seq_len = seq_2bit.size
                     num_windows = max(0, seq_len - guide_len + 1)
                     counts["total_windows"] += num_windows
+
+                    if seq_len < guide_len or (ambig_mask is not None and np.all(ambig_mask)):
+                        continue
 
                     # 3. Forward Strand Alignment
                     t0 = time.perf_counter()
@@ -170,6 +180,7 @@ class PipelineProfiler:
                         chunk=chunk,
                         effective_config=align_config,
                         powers=powers,
+                        ambig_mask=ambig_mask,
                     )
                     t_fwd_align += time.perf_counter() - t0
 
@@ -179,16 +190,21 @@ class PipelineProfiler:
                     if align_config.search_reverse_strand:
                         t0 = time.perf_counter()
                         rc_seq_2bit = np.ascontiguousarray((seq_2bit ^ 3)[::-1])
-                        rc_seq_str = reverse_complement(seq_str) if seq_str is not None else None
+                        rc_ambig_mask = (
+                            np.ascontiguousarray(ambig_mask[::-1])
+                            if ambig_mask is not None
+                            else None
+                        )
                         rev_hits = self.aligner._scan_single_strand(
                             seq_2bit=rc_seq_2bit,
-                            seq_str=rc_seq_str,
+                            seq_str=None,
                             guide_encoded=guide_encoded,
                             guide_len=guide_len,
                             strand=Strand.REVERSE,
                             chunk=chunk,
                             effective_config=align_config,
                             powers=powers,
+                            ambig_mask=rc_ambig_mask,
                         )
                         t_rev_align += time.perf_counter() - t0
                         chunk_hits.extend(rev_hits)
