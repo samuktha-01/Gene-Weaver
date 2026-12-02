@@ -360,3 +360,48 @@ class TestGenomicChunkerValidation:
         chunker = GenomicChunker()
         with pytest.raises(TypeError, match="Unsupported sequence type"):
             chunker.chunk(12345)  # type: ignore
+
+
+class TestGenomicChunkerSegmentStreaming:
+    """Verifies bounded rolling-buffer chunking matches full-sequence chunking."""
+
+    @pytest.mark.parametrize(
+        "seq_len,chunk_size,halo_size,seg_step",
+        [
+            (10, 50, 10, 3),     # chunk_size > chrom length
+            (99, 100, 10, 7),    # C - 1
+            (100, 100, 10, 11),  # C
+            (101, 100, 10, 1),   # C + 1 (1-bp segments!)
+            (110, 100, 10, 13),  # C + H
+            (111, 100, 10, 17),  # C + H + 1
+            (350, 100, 22, 64),  # multiple chunks, standard segment
+            (350, 100, 22, 500), # single huge segment > chrom
+        ],
+    )
+    def test_stream_from_segments_exact_equivalence(
+        self, seq_len: int, chunk_size: int, halo_size: int, seg_step: int
+    ):
+        bases = "ACGTNRYS"
+        seq = "".join(bases[(i * 7 + 3) % len(bases)] for i in range(seq_len))
+        chunker = GenomicChunker(chunk_size=chunk_size, halo_size=halo_size)
+
+        expected_chunks = chunker.chunk(seq, chromosome="chrTest")
+        segments = (seq[i : i + seg_step] for i in range(0, len(seq), seg_step))
+        streamed_chunks = list(chunker.stream_from_segments(segments, chromosome="chrTest"))
+
+        assert len(streamed_chunks) == len(expected_chunks)
+        for s_chk, e_chk in zip(streamed_chunks, expected_chunks):
+            assert s_chk.chunk_id == e_chk.chunk_id
+            assert s_chk.chromosome == e_chk.chromosome
+            assert s_chk.global_start == e_chk.global_start
+            assert s_chk.global_end == e_chk.global_end
+            assert s_chk.core_end == e_chk.core_end
+            assert s_chk.halo_end == e_chk.halo_end
+            assert s_chk.halo_length == e_chk.halo_length
+            assert s_chk.actual_length == e_chk.actual_length
+            assert s_chk.actual_length <= chunk_size + halo_size
+            assert s_chk.sequence_data == e_chk.sequence_data
+
+    def test_stream_from_segments_empty_input_yields_nothing(self):
+        chunker = GenomicChunker(chunk_size=100, halo_size=20)
+        assert list(chunker.stream_from_segments(["", ""], chromosome="chrEmpty")) == []

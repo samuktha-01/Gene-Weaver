@@ -1,5 +1,6 @@
 """Unit tests for FastaReader genomic file parsing and validation."""
 
+import gzip
 from pathlib import Path
 import pytest
 
@@ -231,3 +232,93 @@ class TestFastaReaderMalformedAndEdgeCases:
 
         with pytest.raises(InvalidFileFormatError, match="Unsupported file format"):
             FastaReader(bad_ext)
+
+
+class TestFastaReaderIncrementalStreaming:
+    """Tests bounded-memory incremental FASTA streaming across edge cases and formats."""
+
+    def test_stream_record_streams_single_and_gz_equivalence(self, temp_fasta_dir: Path):
+        seq = "ACGTacgtNNRY" * 5_000 + "ACGT"
+        plain_path = temp_fasta_dir / "single_long.fasta"
+        plain_path.write_text(
+            ">NC_000001.11:100-60104 Synthetic contig\n"
+            + "\n".join(seq[i : i + 60] for i in range(0, len(seq), 60))
+            + "\n",
+            encoding="utf-8",
+        )
+        gz_path = temp_fasta_dir / "single_long.fasta.gz"
+        with gzip.open(gz_path, "wt", encoding="utf-8") as gz_handle:
+            gz_handle.write(plain_path.read_text(encoding="utf-8"))
+
+        for path in (plain_path, gz_path):
+            reader = FastaReader(path, allow_ambiguity=True)
+            streamed = []
+            for meta, seg_gen in reader.stream_record_streams(segment_size=1024):
+                assert not hasattr(meta, "sequence")
+                segs = list(seg_gen)
+                assert all(len(s) <= 1024 for s in segs)
+                joined = "".join(segs)
+                assert meta.length == len(seq)
+                assert meta.accession == "NC_000001.11"
+                assert meta.coordinates == (100, 60104)
+                streamed.append((meta.identifier, joined))
+
+            expected = [(r.identifier, r.sequence) for r in FastaReader(path, allow_ambiguity=True).read_records()]
+            assert streamed == expected
+
+    def test_stream_record_streams_multi_record_and_short_lines(self, temp_fasta_dir: Path):
+        file_path = temp_fasta_dir / "multi_short.fa"
+        chr1_seq = "ACGTACGTAC" * 30  # 300 bp
+        chr2_seq = "GGTACCNRYS" * 25  # 250 bp with IUPAC symbols
+        lines = [">chr1 first contig\n"]
+        lines.extend(f"{chr1_seq[i:i+5]}\n" for i in range(0, len(chr1_seq), 5))
+        lines.append("\n>chr2 second contig\n")
+        lines.extend(f"{chr2_seq[i:i+7]}\n" for i in range(0, len(chr2_seq), 7))
+        file_path.write_text("".join(lines), encoding="utf-8")
+
+        reader = FastaReader(file_path, allow_ambiguity=True)
+        out = {}
+        metas = []
+        for meta, seg_gen in reader.stream_record_streams(segment_size=64):
+            segs = list(seg_gen)
+            assert all(len(s) <= 64 for s in segs)
+            out[meta.identifier] = "".join(segs)
+            metas.append(meta)
+
+        assert [m.identifier for m in metas] == ["chr1", "chr2"]
+        assert metas[0].length == 300
+        assert metas[1].length == 250
+        assert out["chr1"] == chr1_seq
+        assert out["chr2"] == chr2_seq
+
+    def test_stream_record_streams_validation_and_ambiguity_policy(self, temp_fasta_dir: Path):
+        ambig_path = temp_fasta_dir / "ambig.fa"
+        ambig_path.write_text(">chr1\nACGTNRYSW\nACGT\n", encoding="utf-8")
+
+        strict_reader = FastaReader(ambig_path, allow_ambiguity=False)
+        with pytest.raises(InvalidSequenceError, match="Invalid nucleotide character 'N'"):
+            for _, seg_gen in strict_reader.stream_record_streams(segment_size=4):
+                list(seg_gen)
+
+        empty_path = temp_fasta_dir / "empty_mid.fa"
+        empty_path.write_text(">chr1\n>chr2\nACGT\n", encoding="utf-8")
+        with pytest.raises(EmptySequenceError, match="contains no sequence data"):
+            for _, seg_gen in FastaReader(empty_path).stream_record_streams():
+                list(seg_gen)
+
+    def test_get_chromosome_lengths_and_chunk_streaming_gz(self, temp_fasta_dir: Path):
+        gz_path = temp_fasta_dir / "multi.fa.gz"
+        content = (
+            ">chrA\n" + "ACGT" * 50 + "\n"
+            ">chrB\n" + "GGCC" * 20 + "N" + "AATT" * 10 + "\n"
+        )
+        with gzip.open(gz_path, "wt", encoding="utf-8") as handle:
+            handle.write(content)
+
+        reader = FastaReader(gz_path, allow_ambiguity=True)
+        assert reader.get_chromosome_lengths() == {"chrA": 200, "chrB": 121}
+
+        chunked = list(reader.stream_chromosomes(chunk_size=60))
+        assert [cid for cid, _ in chunked] == ["chrA", "chrB"]
+        assert "".join(list(chunked[0][1])) == "ACGT" * 50
+        assert "".join(list(chunked[1][1])) == "GGCC" * 20 + "N" + "AATT" * 10

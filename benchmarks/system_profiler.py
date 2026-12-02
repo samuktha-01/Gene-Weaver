@@ -188,21 +188,28 @@ class MemoryTracker:
         self.process_rss_mb: float = 0.0
         self.process_vms_mb: float = 0.0
         self.method_name: str = "tracemalloc"
+        self.max_sequence_buffer_bp: int = 0
+
+    def sample(self, buffer_bp: Optional[int] = None) -> None:
+        """Records peak OS process memory (RSS/VMS) and optional sequence buffer length."""
+        rss_mb, vms_mb, method = SystemProfiler.get_process_memory_mb()
+        self.process_rss_mb = max(self.process_rss_mb, rss_mb)
+        self.process_vms_mb = max(self.process_vms_mb, vms_mb)
+        if buffer_bp is not None:
+            self.max_sequence_buffer_bp = max(self.max_sequence_buffer_bp, buffer_bp)
+        self.method_name = f"tracemalloc+{method}" if method != "unavailable" else "tracemalloc_only"
 
     def __enter__(self) -> "MemoryTracker":
         tracemalloc.start()
         tracemalloc.reset_peak()
+        self.sample()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         _, peak_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         self.python_peak_mb = peak_bytes / (1024.0 * 1024.0)
-
-        rss_mb, vms_mb, method = SystemProfiler.get_process_memory_mb()
-        self.process_rss_mb = rss_mb
-        self.process_vms_mb = vms_mb
-        self.method_name = f"tracemalloc+{method}" if method != "unavailable" else "tracemalloc_only"
+        self.sample()
 
     def get_metrics(self) -> MemoryMetrics:
         """Returns populated MemoryMetrics container."""
@@ -211,4 +218,5 @@ class MemoryTracker:
             process_memory_rss_mb=self.process_rss_mb,
             process_memory_vms_mb=self.process_vms_mb,
             measurement_method=self.method_name,
+            max_sequence_buffer_bp=self.max_sequence_buffer_bp,
         )

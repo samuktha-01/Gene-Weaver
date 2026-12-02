@@ -6,6 +6,8 @@ execution against both synthetic sequences and the real GRCh38 chr1_region datas
 """
 
 import csv
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import pytest
@@ -349,3 +351,138 @@ class TestCPUPipelineRealDataset:
         assert json_out.exists()
         assert csv_out.stat().st_size > 0
         assert json_out.stat().st_size > 0
+
+
+class TestCPUPipelineBoundedStreaming:
+    """Tests bounded FASTA/chunk streaming, equivalence, coordinates, and Run Manifest integrity."""
+
+    def test_streaming_multi_chrom_boundary_equivalence_and_manifest_sha256(
+        self, tmp_path: Path, tmp_output_dir: Path, monkeypatch
+    ):
+        spacer = "GAGTCCGAGCAGAAGAAGAA"  # 20 nt
+        fwd_site = spacer + "TGG"
+        rc_site = "CCG" + "TTCTTCTTCTGCTCGGACTC"  # reverse strand target with AGG PAM
+
+        # Build two contigs with GenBank coordinates and a boundary-spanning target near offset 110
+        chr1_parts = ["ACGT" * 27]  # 108 bp
+        chr1_parts.append(fwd_site)  # crosses 120 bp boundary
+        chr1_parts.append("NNNN" + "RYRY" + "TGCATGCA" * 10 + rc_site + "ACGT" * 15)
+        chr1_seq = "".join(chr1_parts)
+
+        chr2_seq = ("ACGT" * 20) + fwd_site + ("TGCA" * 15)
+
+        fasta_path = tmp_path / "multi_coords.fasta"
+        fasta_path.write_text(
+            f">NC_000001.11:1001-{1000 + len(chr1_seq)} synthetic chr1\n"
+            + "\n".join(chr1_seq[i : i + 50] for i in range(0, len(chr1_seq), 50))
+            + f"\n>NC_000002.12:5000-{4999 + len(chr2_seq)} synthetic chr2\n"
+            + "\n".join(chr2_seq[i : i + 50] for i in range(0, len(chr2_seq), 50))
+            + "\n",
+            encoding="utf-8",
+        )
+        expected_sha256 = hashlib.sha256(fasta_path.read_bytes()).hexdigest()
+
+        # Verify pipeline streams via FastaReader.stream_record_streams & GenomicChunker.stream_from_segments
+        from geneweaver.genomic_parser.fasta_reader import FastaReader
+        from geneweaver.sequence_processor.chunker import GenomicChunker
+
+        seen_record_types = []
+        orig_classify = CPUPipeline._classify_candidates
+
+        def spy_classify(hits, config, fasta_records):
+            for rec in fasta_records.values():
+                seen_record_types.append(type(rec).__name__)
+                assert not hasattr(rec, "sequence")
+            return orig_classify(hits, config=config, fasta_records=fasta_records)
+
+        monkeypatch.setattr(CPUPipeline, "_classify_candidates", staticmethod(spy_classify))
+
+        def forbid_full_read(*args, **kwargs):
+            raise AssertionError("Streaming pipeline must not materialize full records")
+
+        monkeypatch.setattr(FastaReader, "read_records", forbid_full_read)
+        monkeypatch.setattr(FastaReader, "stream_records", forbid_full_read)
+        monkeypatch.setattr(GenomicChunker, "stream_chunks", forbid_full_read)
+
+        csv_small = tmp_output_dir / "small_chunk.csv"
+        json_small = tmp_output_dir / "small_chunk.json"
+        res_small = CPUPipeline().run(
+            PipelineConfig(
+                fasta_path=fasta_path,
+                guide_sequence=spacer,
+                max_mismatches=2,
+                chunk_size=120,
+                halo_size=25,
+                output_csv=csv_small,
+                output_json=json_small,
+                output_manifest=tmp_output_dir / "small_manifest.json",
+            )
+        )
+
+        # Single-chunk-per-chrom configuration (chunk_size > chromosome length)
+        res_large = CPUPipeline().run(
+            PipelineConfig(
+                fasta_path=fasta_path,
+                guide_sequence=spacer,
+                max_mismatches=2,
+                chunk_size=5_000,
+                halo_size=25,
+                output_csv=tmp_output_dir / "large_chunk.csv",
+                output_json=tmp_output_dir / "large_chunk.json",
+                output_manifest=tmp_output_dir / "large_manifest.json",
+            )
+        )
+
+        assert seen_record_types and all(t == "FastaRecordMetadata" for t in seen_record_types)
+        assert res_small.statistics.total_records == 2
+        assert res_small.statistics.total_base_pairs == len(chr1_seq) + len(chr2_seq)
+        assert res_small.statistics.total_chunks > res_large.statistics.total_chunks
+
+        sigs_small = [
+            (h.chromosome, h.strand, h.protospacer_start, h.protospacer_end, h.pam_sequence, h.mismatch_count)
+            for h in res_small.hits
+        ]
+        sigs_large = [
+            (h.chromosome, h.strand, h.protospacer_start, h.protospacer_end, h.pam_sequence, h.mismatch_count)
+            for h in res_large.hits
+        ]
+        assert sigs_small == sigs_large
+        assert len(sigs_small) == 3  # chr1 fwd + chr1 rev + chr2 fwd
+
+        # Check multi-chrom exported genomic coordinates match NC_ offsets
+        json_payload = json.loads(json_small.read_text(encoding="utf-8"))
+        genomic_coords = {
+            (row["chromosome"], row["strand"], row["genomic_start"])
+            for row in json_payload["results"]
+        }
+        assert (f"NC_000001.11:1001-{1000 + len(chr1_seq)}", "+", 1001 + 108) in genomic_coords
+        assert (f"NC_000002.12:5000-{4999 + len(chr2_seq)}", "+", 5000 + 80) in genomic_coords
+
+        manifest_payload = json.loads((tmp_output_dir / "small_manifest.json").read_text(encoding="utf-8"))
+        assert manifest_payload["input"]["fasta_sha256"] == expected_sha256
+
+    def test_streaming_pipeline_gzip_fasta_and_manifest(self, tmp_path: Path, tmp_output_dir: Path):
+        spacer = "GAGTCCGAGCAGAAGAAGAA"
+        seq = ("ACGT" * 10) + spacer + "AGG" + ("TCGA" * 10)
+        gz_path = tmp_path / "compressed.fasta.gz"
+        with gzip.open(gz_path, "wt", encoding="utf-8") as handle:
+            handle.write(f">chr1\n{seq}\n")
+        expected_sha = hashlib.sha256(gz_path.read_bytes()).hexdigest()
+
+        result = CPUPipeline().run(
+            PipelineConfig(
+                fasta_path=gz_path,
+                guide_sequence=spacer,
+                max_mismatches=1,
+                max_seed_mismatches=1,
+                chunk_size=50,
+                halo_size=25,
+                output_manifest=tmp_output_dir / "gz_manifest.json",
+            )
+        )
+        assert result.statistics.total_records == 1
+        assert result.statistics.total_base_pairs == len(seq)
+        assert result.statistics.retained_candidates == 1
+        assert result.manifest_path is not None
+        manifest_data = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+        assert manifest_data["input"]["fasta_sha256"] == expected_sha

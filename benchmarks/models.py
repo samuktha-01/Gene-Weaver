@@ -130,6 +130,7 @@ class MemoryMetrics:
     process_memory_rss_mb: float = 0.0
     process_memory_vms_mb: float = 0.0
     measurement_method: str = "tracemalloc"
+    max_sequence_buffer_bp: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         """Converts memory metrics to a serializable dictionary."""
@@ -138,6 +139,7 @@ class MemoryMetrics:
             "process_memory_rss_mb": round(self.process_memory_rss_mb, 2),
             "process_memory_vms_mb": round(self.process_memory_vms_mb, 2),
             "measurement_method": self.measurement_method,
+            "max_sequence_buffer_bp": self.max_sequence_buffer_bp,
         }
 
 
@@ -275,6 +277,7 @@ class AggregatedBenchmarkResult:
     python_peak_memory_mb: float
     process_memory_rss_mb: float
     counts: PipelineCounts
+    max_sequence_buffer_bp: int = 0
     correctness_verified: bool = True
     correctness_notes: str = "Verified"
 
@@ -297,6 +300,7 @@ class AggregatedBenchmarkResult:
             "throughput_windows_sec": self.throughput_windows_stats.to_dict(),
             "python_peak_memory_mb": round(self.python_peak_memory_mb, 2),
             "process_memory_rss_mb": round(self.process_memory_rss_mb, 2),
+            "max_sequence_buffer_bp": self.max_sequence_buffer_bp,
             "counts": self.counts.to_dict(),
             "correctness_verified": self.correctness_verified,
             "correctness_notes": self.correctness_notes,

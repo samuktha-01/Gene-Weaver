@@ -420,3 +420,70 @@ class TestPipelineProfilerAmbiguityAndSeedConfig:
             for h in pipe_res.hits[:25]
         )
         assert prof_res.candidate_signatures == expected_sigs
+
+
+class TestStreamingProfilerAndMemoryBenchmark:
+    """Verifies bounded-memory streaming instrumentation in PipelineProfiler and memory benchmark."""
+
+    def test_profiler_uses_bounded_streaming_and_records_buffer_size(self, tmp_path, monkeypatch):
+        from benchmarks.pipeline_profiler import PipelineProfiler
+        from geneweaver.pipeline.cpu_pipeline import PipelineConfig
+        from geneweaver.sequence_processor.chunker import GenomicChunker
+
+        fasta_path = tmp_path / "stream_prof.fa"
+        guide = "GCTTATCCAGTCTGCTACGC"
+        SyntheticGenomicGenerator.create_benchmark_fasta(
+            output_path=fasta_path,
+            length_bp=80_000,
+            guide_spacer=guide,
+            seed=7,
+        )
+
+        def forbid_non_streaming(*args, **kwargs):
+            raise AssertionError("PipelineProfiler must use incremental streaming APIs")
+
+        monkeypatch.setattr(FastaReader, "read_records", forbid_non_streaming)
+        monkeypatch.setattr(FastaReader, "stream_records", forbid_non_streaming)
+        monkeypatch.setattr(GenomicChunker, "stream_chunks", forbid_non_streaming)
+
+        cfg = PipelineConfig(
+            fasta_path=fasta_path,
+            guide_sequence=guide,
+            max_mismatches=3,
+            chunk_size=15_000,
+            halo_size=22,
+        )
+        run = PipelineProfiler().profile_run(cfg)
+        assert run.counts.total_base_pairs == 80_000
+        assert run.counts.total_chunks == 6
+        assert 0 < run.memory.max_sequence_buffer_bp <= 15_022
+        assert run.memory.process_memory_rss_mb >= 0.0
+
+    def test_memory_tracker_sample_tracks_peak_buffer_and_rss(self):
+        with MemoryTracker() as tracker:
+            tracker.sample(buffer_bp=1_000)
+            tracker.sample(buffer_bp=50_000)
+            tracker.sample(buffer_bp=12_000)
+        metrics = tracker.get_metrics()
+        assert metrics.max_sequence_buffer_bp == 50_000
+        assert metrics.to_dict()["max_sequence_buffer_bp"] == 50_000
+
+    def test_memory_scaling_benchmark_single_size(self, tmp_path: Path):
+        from benchmarks.memory_benchmark import run_memory_scaling_benchmark
+
+        out_json = tmp_path / "mem_scale.json"
+        measurements = run_memory_scaling_benchmark(
+            sizes_mbp=(1,),
+            chunk_size_bp=250_000,
+            halo_size_bp=64,
+            max_mismatches=3,
+            output_json=out_json,
+            isolate_subprocesses=False,
+        )
+        assert len(measurements) == 1
+        m = measurements[0]
+        assert m.sequence_size_bp == 1_000_000
+        assert m.total_chunks == 4
+        assert m.max_sequence_buffer_bp <= 250_064
+        assert m.retained_candidates >= 1
+        assert out_json.exists()

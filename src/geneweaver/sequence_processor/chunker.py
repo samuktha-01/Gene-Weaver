@@ -283,6 +283,109 @@ class GenomicChunker:
         for record in records:
             yield from self.stream_chunks(sequence=record)
 
+    def stream_from_segments(
+        self,
+        segments: Iterable[str],
+        chromosome: str = "chr1",
+    ) -> Generator[ChunkDescriptor, None, None]:
+        """Incrementally partitions streaming sequence segments into bounded-memory chunks.
+
+        Maintains a rolling character buffer bounded by `chunk_size + halo_size + segment_size`
+        rather than materializing the entire chromosome in memory. Emits identical chunks,
+        halo overlaps, and global coordinates to `stream_chunks()`.
+
+        Args:
+            segments: Iterable yielding normalized uppercase nucleotide sequence segments.
+            chromosome: Chromosome or contig identifier.
+
+        Yields:
+            ChunkDescriptor instances in ascending genomic coordinate order.
+        """
+        buf_parts: List[str] = []
+        buf_len = 0
+        core_start = 0
+        chunk_idx = 0
+        chunk_sz = self.chunk_size
+        halo_sz = self.halo_size
+        emit_threshold = chunk_sz + halo_sz
+
+        for seg in segments:
+            if not seg:
+                continue
+            buf_parts.append(seg)
+            buf_len += len(seg)
+
+            if buf_len >= emit_threshold:
+                buf = "".join(buf_parts)
+                buf_parts.clear()
+                pos = 0
+                total_buf = len(buf)
+
+                while total_buf - pos >= emit_threshold:
+                    core_end = core_start + chunk_sz
+                    global_end = core_end + halo_sz
+                    chunk_slice = buf[pos : pos + emit_threshold]
+                    chunk_id = f"{chromosome}_chunk_{chunk_idx:04d}"
+
+                    yield ChunkDescriptor(
+                        chunk_id=chunk_id,
+                        chromosome=chromosome,
+                        chunk_index=chunk_idx,
+                        global_start=core_start,
+                        global_end=global_end,
+                        actual_length=emit_threshold,
+                        core_start=core_start,
+                        core_end=core_end,
+                        halo_start=core_end,
+                        halo_end=global_end,
+                        sequence_data=chunk_slice,
+                    )
+
+                    pos += chunk_sz
+                    core_start = core_end
+                    chunk_idx += 1
+
+                rem = buf[pos:]
+                if rem:
+                    buf_parts.append(rem)
+                    buf_len = len(rem)
+                else:
+                    buf_len = 0
+
+        # Flush remaining bases at end of chromosome
+        if buf_parts:
+            buf = "".join(buf_parts)
+            buf_parts.clear()
+            pos = 0
+            total_buf = len(buf)
+
+            while pos < total_buf:
+                remaining = total_buf - pos
+                core_len = min(chunk_sz, remaining)
+                actual_len = min(core_len + halo_sz, remaining)
+                core_end = core_start + core_len
+                global_end = core_start + actual_len
+                chunk_slice = buf[pos : pos + actual_len]
+                chunk_id = f"{chromosome}_chunk_{chunk_idx:04d}"
+
+                yield ChunkDescriptor(
+                    chunk_id=chunk_id,
+                    chromosome=chromosome,
+                    chunk_index=chunk_idx,
+                    global_start=core_start,
+                    global_end=global_end,
+                    actual_length=actual_len,
+                    core_start=core_start,
+                    core_end=core_end,
+                    halo_start=core_end,
+                    halo_end=global_end,
+                    sequence_data=chunk_slice,
+                )
+
+                pos += core_len
+                core_start = core_end
+                chunk_idx += 1
+
     def partition(
         self,
         chromosome: str,

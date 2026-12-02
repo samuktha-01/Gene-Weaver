@@ -22,7 +22,7 @@ from benchmarks.system_profiler import MemoryTracker, SystemProfiler
 from geneweaver.alignment.cpu_aligner import CPUAligner
 from geneweaver.alignment.models import AlignmentConfig, GuideTarget, Strand
 from geneweaver.genomic_parser.fasta_reader import FastaReader
-from geneweaver.genomic_parser.records import FastaRecord
+from geneweaver.genomic_parser.records import FastaRecordMetadata
 from geneweaver.genomic_parser.validator import SequenceValidator
 from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
 from geneweaver.result_manager.exporter import ResultExporter
@@ -129,7 +129,8 @@ class PipelineProfiler:
         reader = FastaReader(file_path=fasta_path, allow_ambiguity=config.allow_ambiguity)
 
         all_scored_hits: List[ScoredCandidateHit] = []
-        fasta_records_map: Dict[str, FastaRecord] = {}
+        record_metadata_map: Dict[str, FastaRecordMetadata] = {}
+        segment_size = min(65_536, config.chunk_size)
 
         # Guide parameters for alignment
         guide_spacer = guide_target.spacer if guide_target.spacer else guide_target.sequence
@@ -137,26 +138,60 @@ class PipelineProfiler:
         guide_encoded = guide_target.encoded_2bit[:guide_len]
         powers = (1 << np.arange(guide_len, dtype=np.uint32))
 
+        def _timed_segments(seg_iter):
+            nonlocal t_fasta_parsing
+            while True:
+                t_seg = time.perf_counter()
+                try:
+                    seg = next(seg_iter)
+                except StopIteration:
+                    t_fasta_parsing += time.perf_counter() - t_seg
+                    break
+                t_fasta_parsing += time.perf_counter() - t_seg
+                yield seg
+
         # Memory tracking
         with MemoryTracker() as mem_tracker:
             t_total_start = time.perf_counter()
 
-            # 1. Stream FASTA records
+            # 1. Stream FASTA record metadata and bounded sequence segments
             t0 = time.perf_counter()
-            records_gen = reader.stream_records()
+            record_stream_iter = iter(reader.stream_record_streams(segment_size=segment_size))
             t_fasta_parsing += time.perf_counter() - t0
 
-            for record in records_gen:
-                counts["total_base_pairs"] += record.length
-                fasta_records_map[record.identifier] = record
-
-                # 2. Partition into chunks
+            while True:
                 t0 = time.perf_counter()
-                chunks = list(chunker.stream_chunks(record))
-                t_chunking += time.perf_counter() - t0
-                counts["total_chunks"] += len(chunks)
+                try:
+                    record_meta, segments = next(record_stream_iter)
+                except StopIteration:
+                    t_fasta_parsing += time.perf_counter() - t0
+                    break
+                t_fasta_parsing += time.perf_counter() - t0
 
-                for chunk in chunks:
+                record_metadata_map[record_meta.identifier] = record_meta
+
+                # 2. Partition incrementally into bounded chunks (no list materialization)
+                chunk_iter = chunker.stream_from_segments(
+                    _timed_segments(segments),
+                    chromosome=record_meta.identifier,
+                )
+
+                while True:
+                    t_chunk_start = time.perf_counter()
+                    t_parse_before = t_fasta_parsing
+                    try:
+                        chunk = next(chunk_iter)
+                    except StopIteration:
+                        t_chunking += (time.perf_counter() - t_chunk_start) - (
+                            t_fasta_parsing - t_parse_before
+                        )
+                        break
+                    t_chunking += (time.perf_counter() - t_chunk_start) - (
+                        t_fasta_parsing - t_parse_before
+                    )
+
+                    counts["total_chunks"] += 1
+                    mem_tracker.sample(buffer_bp=len(chunk.sequence_data))
                     # Resolve sequence and IUPAC ambiguity mask using CPUAligner policy
                     seq_2bit, seq_str, ambig_mask = self.aligner._resolve_chunk_sequence_and_mask(
                         chunk.sequence_data,
@@ -244,12 +279,14 @@ class PipelineProfiler:
 
                     all_scored_hits.extend(chunk_scored)
 
+                counts["total_base_pairs"] += record_meta.length
+
             # 7. Classification and Deterministic Ranking
             t0 = time.perf_counter()
             classified_hits = CPUPipeline._classify_candidates(
                 all_scored_hits,
                 config=config,
-                fasta_records=fasta_records_map,
+                fasta_records=record_metadata_map,
             )
             ranking_result = ranker.rank(classified_hits, config=ranking_cfg)
             t_ranking += time.perf_counter() - t0
@@ -265,13 +302,13 @@ class PipelineProfiler:
                     ResultExporter.export_csv(
                         results=ranking_result,
                         output_path=config.output_csv,
-                        fasta_records=fasta_records_map,
+                        fasta_records=record_metadata_map,
                     )
                 if config.output_json:
                     ResultExporter.export_json(
                         results=ranking_result,
                         output_path=config.output_json,
-                        fasta_records=fasta_records_map,
+                        fasta_records=record_metadata_map,
                     )
                 t_export += time.perf_counter() - t0
 

@@ -12,7 +12,7 @@ import logging
 from pathlib import Path
 import time
 import tracemalloc
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -20,7 +20,7 @@ from geneweaver.alignment.cpu_aligner import CPUAligner
 from geneweaver.alignment.models import AlignmentConfig, GuideTarget, Strand
 from geneweaver.genomic_parser.exceptions import FastaParsingError, InvalidSequenceError
 from geneweaver.genomic_parser.fasta_reader import FastaReader
-from geneweaver.genomic_parser.records import FastaRecord
+from geneweaver.genomic_parser.records import FastaRecord, FastaRecordMetadata
 from geneweaver.genomic_parser.validator import SequenceValidator
 from geneweaver.result_manager.exporter import ResultExporter
 from geneweaver.result_manager.manifest import RunManifest
@@ -302,22 +302,24 @@ class CPUPipeline:
         chunker = GenomicChunker(chunk_size=config.chunk_size, halo_size=config.halo_size)
 
         all_scored_hits: List[ScoredCandidateHit] = []
-        fasta_records_map: Dict[str, FastaRecord] = {}
+        record_metadata_map: Dict[str, FastaRecordMetadata] = {}
+        segment_size = min(65_536, config.chunk_size)
 
         _report("Streaming genomic records...", 5.0)
 
-        # 2. Stream records and process chunk by chunk
-        for record in reader.stream_records():
+        # 2. Stream records and process chunk by chunk without retaining full chromosomes
+        for record_meta, segments in reader.stream_record_streams(segment_size=segment_size):
             stats.total_records += 1
-            stats.total_base_pairs += record.length
-            fasta_records_map[record.identifier] = record
+            record_metadata_map[record_meta.identifier] = record_meta
 
             _report(
-                f"Processing record '{record.identifier}' (length: {record.length:,} bp)...",
+                f"Processing record '{record_meta.identifier}'...",
                 10.0,
             )
 
-            for chunk in chunker.stream_chunks(record):
+            for chunk in chunker.stream_from_segments(
+                segments, chromosome=record_meta.identifier
+            ):
                 stats.total_chunks += 1
 
                 # Align candidates across chunk (both strands)
@@ -364,11 +366,13 @@ class CPUPipeline:
 
                 all_scored_hits.extend(chunk_scored)
 
+            stats.total_base_pairs += record_meta.length
+
         # 3. Classify on-target vs off-target candidates
         classified_hits = self._classify_candidates(
             all_scored_hits,
             config=config,
-            fasta_records=fasta_records_map,
+            fasta_records=record_metadata_map,
         )
 
         _report(
@@ -395,7 +399,7 @@ class CPUPipeline:
             csv_path = ResultExporter.export_csv(
                 results=ranking_result,
                 output_path=config.output_csv,
-                fasta_records=fasta_records_map,
+                fasta_records=record_metadata_map,
             )
 
         json_path = None
@@ -419,7 +423,7 @@ class CPUPipeline:
                 output_path=config.output_json,
                 metadata=run_metadata,
                 statistics=stats.to_dict(),
-                fasta_records=fasta_records_map,
+                fasta_records=record_metadata_map,
             )
 
         # 7. Generate and export reproducible run manifest
@@ -508,7 +512,7 @@ class CPUPipeline:
     def _classify_candidates(
         hits: Sequence[ScoredCandidateHit],
         config: PipelineConfig,
-        fasta_records: Dict[str, FastaRecord],
+        fasta_records: Mapping[str, Union[FastaRecord, FastaRecordMetadata]],
     ) -> List[ScoredCandidateHit]:
         """Classifies candidate sites as ON_TARGET or OFF_TARGET.
 

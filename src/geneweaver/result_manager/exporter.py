@@ -22,10 +22,10 @@ Coordinate System Conventions:
 import csv
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from geneweaver.alignment.models import Strand
-from geneweaver.genomic_parser.records import FastaRecord
+from geneweaver.genomic_parser.records import FastaRecord, FastaRecordMetadata
 from geneweaver.scoring.candidate_ranker import CandidateRankingResult
 from geneweaver.scoring.mismatch_scorer import ScoredCandidateHit
 
@@ -72,15 +72,16 @@ class ResultExporter:
         cls,
         results: CandidateRankingResult,
         output_path: Union[Path, str],
-        fasta_records: Optional[Dict[str, FastaRecord]] = None,
+        fasta_records: Optional[Mapping[str, Union[FastaRecord, FastaRecordMetadata]]] = None,
     ) -> Path:
         """Exports ranked off-target candidates to a comma-separated values (CSV) file.
 
         Args:
             results: CandidateRankingResult from CandidateRanker.
             output_path: Destination file path for the CSV output.
-            fasta_records: Optional mapping of record identifiers to FastaRecord objects
-                used to resolve chromosome header offsets and accession numbers.
+            fasta_records: Optional mapping of record identifiers to FastaRecord or
+                FastaRecordMetadata objects used to resolve chromosome header offsets
+                and accession numbers.
 
         Returns:
             Resolved Path object of the generated CSV file.
@@ -105,7 +106,7 @@ class ResultExporter:
         output_path: Union[Path, str],
         metadata: Optional[Dict[str, Any]] = None,
         statistics: Optional[Dict[str, Any]] = None,
-        fasta_records: Optional[Dict[str, FastaRecord]] = None,
+        fasta_records: Optional[Mapping[str, Union[FastaRecord, FastaRecordMetadata]]] = None,
         indent: int = 2,
     ) -> Path:
         """Exports ranked off-target candidates and run metadata to a structured JSON file.
@@ -115,7 +116,8 @@ class ResultExporter:
             output_path: Destination file path for the JSON output.
             metadata: Optional dictionary of run configuration and environment metadata.
             statistics: Optional dictionary of processing and runtime performance metrics.
-            fasta_records: Optional mapping of record identifiers to FastaRecord objects.
+            fasta_records: Optional mapping of record identifiers to FastaRecord or
+                FastaRecordMetadata objects.
             indent: JSON indentation spaces (default: 2).
 
         Returns:
@@ -142,7 +144,7 @@ class ResultExporter:
         results: CandidateRankingResult,
         metadata: Optional[Dict[str, Any]] = None,
         statistics: Optional[Dict[str, Any]] = None,
-        fasta_records: Optional[Dict[str, FastaRecord]] = None,
+        fasta_records: Optional[Mapping[str, Union[FastaRecord, FastaRecordMetadata]]] = None,
     ) -> Dict[str, Any]:
         """Converts CandidateRankingResult into a structured Python dictionary."""
         rows = cls._generate_rows(results, fasta_records=fasta_records)
@@ -156,7 +158,7 @@ class ResultExporter:
     @staticmethod
     def calculate_genomic_coordinates(
         hit: Any,
-        record: Optional[FastaRecord] = None,
+        record: Optional[Union[FastaRecord, FastaRecordMetadata]] = None,
     ) -> Dict[str, int]:
         """Calculates 1-based reference-genome coordinates and 0-based region coordinates.
 
@@ -209,7 +211,7 @@ class ResultExporter:
     def _generate_rows(
         cls,
         results: CandidateRankingResult,
-        fasta_records: Optional[Dict[str, FastaRecord]] = None,
+        fasta_records: Optional[Mapping[str, Union[FastaRecord, FastaRecordMetadata]]] = None,
     ) -> List[Dict[str, Any]]:
         """Generates structured dictionary rows from CandidateRankingResult."""
         rows: List[Dict[str, Any]] = []

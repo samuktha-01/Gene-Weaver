@@ -213,6 +213,7 @@ class CPUBenchmarkRunner:
 
         peak_mems = [r.memory.python_peak_memory_mb for r in runs]
         rss_mems = [r.memory.process_memory_rss_mb for r in runs]
+        buf_bps = [r.memory.max_sequence_buffer_bp for r in runs]
 
         return AggregatedBenchmarkResult(
             dataset_name=dataset_name,
@@ -232,6 +233,7 @@ class CPUBenchmarkRunner:
             python_peak_memory_mb=float(np.median(peak_mems)) if peak_mems else 0.0,
             process_memory_rss_mb=float(np.median(rss_mems)) if rss_mems else 0.0,
             counts=runs[0].counts,
+            max_sequence_buffer_bp=int(max(buf_bps)) if buf_bps else 0,
             correctness_verified=correctness_verified,
             correctness_notes=correctness_notes,
         )
@@ -272,6 +274,7 @@ class CPUBenchmarkRunner:
                 "median_windows_per_s": agg.throughput_windows_stats.median,
                 "python_peak_mem_mb": agg.python_peak_memory_mb,
                 "process_rss_mem_mb": agg.process_memory_rss_mb,
+                "max_sequence_buffer_bp": agg.max_sequence_buffer_bp,
                 "total_bp": agg.counts.total_base_pairs,
                 "total_chunks": agg.counts.total_chunks,
                 "raw_candidates": agg.counts.raw_candidates,

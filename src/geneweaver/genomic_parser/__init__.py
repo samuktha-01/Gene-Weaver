@@ -13,12 +13,13 @@ from geneweaver.genomic_parser.exceptions import (
     MalformedHeaderError,
 )
 from geneweaver.genomic_parser.fasta_reader import FastaReader
-from geneweaver.genomic_parser.records import FastaRecord
+from geneweaver.genomic_parser.records import FastaRecord, FastaRecordMetadata
 from geneweaver.genomic_parser.validator import SequenceValidator
 
 __all__ = [
     "FastaReader",
     "FastaRecord",
+    "FastaRecordMetadata",
     "SequenceValidator",
     "FastaParsingError",
     "EmptyFastaFileError",

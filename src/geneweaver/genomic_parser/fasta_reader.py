@@ -12,7 +12,7 @@ from geneweaver.genomic_parser.exceptions import (
     InvalidSequenceError,
     MalformedHeaderError,
 )
-from geneweaver.genomic_parser.records import FastaRecord
+from geneweaver.genomic_parser.records import FastaRecord, FastaRecordMetadata
 from geneweaver.genomic_parser.validator import SequenceValidator
 from geneweaver.sequence_processor.normalizer import SequenceNormalizer
 
@@ -61,11 +61,28 @@ class FastaReader:
             )
         return open(self.file_path, mode="rt", encoding="utf-8", errors="strict", buffering=self.buffer_size)
 
-    def stream_records(self) -> Generator[FastaRecord, None, None]:
-        """Yields parsed and normalized FastaRecord objects one by one.
+    def _open_binary_file(self):
+        """Opens the FASTA file in binary mode for offset-aware bounded streaming."""
+        if str(self.file_path).endswith(".gz"):
+            return gzip.open(self.file_path, mode="rb")
+        return open(self.file_path, mode="rb", buffering=self.buffer_size)
+
+    def stream_record_streams(
+        self,
+        segment_size: int = 65_536,
+    ) -> Generator[Tuple[FastaRecordMetadata, Generator[str, None, None]], None, None]:
+        """Streams FASTA records incrementally with bounded sequence-line buffering.
+
+        Instead of concatenating an entire chromosome into a single string, this yields
+        `(FastaRecordMetadata, segment_generator)` where `segment_generator` reads,
+        normalizes, and validates lines incrementally in bounded segments of roughly
+        `segment_size` nucleotides.
+
+        Args:
+            segment_size: Approximate maximum normalized character batch yielded at once.
 
         Yields:
-            FastaRecord instances containing identifier, normalized sequence, and description.
+            Tuples of `(FastaRecordMetadata, segment_generator)`.
 
         Raises:
             EmptyFastaFileError: If the file contains no valid FASTA records.
@@ -73,94 +90,135 @@ class FastaReader:
             InvalidSequenceError: If sequence content contains invalid characters.
             EmptySequenceError: If a record contains no sequence data.
         """
-        current_id: Optional[str] = None
-        current_desc: str = ""
-        seq_fragments: List[str] = []
-        record_count = 0
-        header_line_num = 0
+        if segment_size <= 0:
+            raise ValueError(f"segment_size must be a positive integer, got {segment_size}")
 
         with self._open_file() as handle:
-            line_num = 0
-            for line_num, raw_line in enumerate(handle, start=1):
+            line_iter = enumerate(handle, start=1)
+            pending_header: Optional[Tuple[int, str, str]] = None
+
+            # Locate the first non-blank, non-comment header line
+            for line_num, raw_line in line_iter:
                 line = raw_line.strip()
-
-                # Skip completely blank lines
-                if not line:
+                if not line or line.startswith(("#", ";")):
                     continue
-
-                # Skip comment lines if any
-                if line.startswith(("#", ";")):
-                    continue
-
-                if line.startswith(">"):
-                    # Process preceding record if one was active
-                    if current_id is not None:
-                        combined_seq = "".join(seq_fragments)
-                        if not combined_seq:
-                            raise EmptySequenceError(
-                                f"FASTA record '{current_id}' contains no sequence data",
-                                file_path=str(self.file_path),
-                                line_number=header_line_num,
-                            )
-                        yield FastaRecord(
-                            identifier=current_id,
-                            sequence=combined_seq,
-                            description=current_desc,
-                        )
-                        record_count += 1
-                        seq_fragments.clear()
-
-                    # Validate new header
-                    identifier, description = SequenceValidator.validate_header(
-                        line,
+                if not line.startswith(">"):
+                    raise MalformedHeaderError(
+                        f"FASTA file must begin with a record header starting with '>': '{line[:40]}'",
+                        file_path=str(self.file_path),
                         line_number=line_num,
-                        file_path=str(self.file_path),
                     )
-                    current_id = identifier
-                    current_desc = description
-                    header_line_num = line_num
-                else:
-                    # Sequence content line
-                    if current_id is None:
-                        raise MalformedHeaderError(
-                            f"FASTA file must begin with a record header starting with '>': '{line[:40]}'",
-                            file_path=str(self.file_path),
-                            line_number=line_num,
-                        )
-
-                    normalized_line = self.normalizer.normalize(line)
-                    is_valid, err_msg = self.normalizer.validate(
-                        normalized_line,
-                        allow_ambiguity=self.allow_ambiguity,
-                    )
-                    if not is_valid:
-                        raise InvalidSequenceError(
-                            f"Invalid sequence in record '{current_id}': {err_msg}",
-                            file_path=str(self.file_path),
-                            line_number=line_num,
-                        )
-                    seq_fragments.append(normalized_line)
-
-            # Flush the final record at end of file
-            if current_id is not None:
-                combined_seq = "".join(seq_fragments)
-                if not combined_seq:
-                    raise EmptySequenceError(
-                        f"FASTA record '{current_id}' at end of file contains no sequence data",
-                        file_path=str(self.file_path),
-                        line_number=header_line_num,
-                    )
-                yield FastaRecord(
-                    identifier=current_id,
-                    sequence=combined_seq,
-                    description=current_desc,
+                ident, desc = SequenceValidator.validate_header(
+                    line,
+                    line_number=line_num,
+                    file_path=str(self.file_path),
                 )
-                record_count += 1
+                pending_header = (line_num, ident, desc)
+                break
 
-        if record_count == 0:
-            raise EmptyFastaFileError(
-                f"FASTA file contains no sequence records: {self.file_path}",
-                file_path=str(self.file_path),
+            if pending_header is None:
+                raise EmptyFastaFileError(
+                    f"FASTA file contains no sequence records: {self.file_path}",
+                    file_path=str(self.file_path),
+                )
+
+            while pending_header is not None:
+                header_line_num, current_id, current_desc = pending_header
+                pending_header = None
+                meta = FastaRecordMetadata(
+                    identifier=current_id,
+                    description=current_desc,
+                    length=0,
+                )
+
+                def _segment_generator(
+                    rec_meta: FastaRecordMetadata = meta,
+                    hdr_line: int = header_line_num,
+                ) -> Generator[str, None, None]:
+                    nonlocal pending_header
+                    buf_parts: List[str] = []
+                    buf_chars = 0
+                    total_bases = 0
+
+                    for line_num, raw_line in line_iter:
+                        line = raw_line.strip()
+                        if not line or line.startswith(("#", ";")):
+                            continue
+                        if line.startswith(">"):
+                            ident, desc = SequenceValidator.validate_header(
+                                line,
+                                line_number=line_num,
+                                file_path=str(self.file_path),
+                            )
+                            pending_header = (line_num, ident, desc)
+                            break
+
+                        normalized_line = self.normalizer.normalize(line)
+                        is_valid, err_msg = self.normalizer.validate(
+                            normalized_line,
+                            allow_ambiguity=self.allow_ambiguity,
+                        )
+                        if not is_valid:
+                            raise InvalidSequenceError(
+                                f"Invalid sequence in record '{rec_meta.identifier}': {err_msg}",
+                                file_path=str(self.file_path),
+                                line_number=line_num,
+                            )
+
+                        if normalized_line:
+                            n_len = len(normalized_line)
+                            total_bases += n_len
+                            rec_meta.length = total_bases
+                            pos = 0
+                            while pos < n_len:
+                                space = segment_size - buf_chars
+                                take = normalized_line[pos : pos + space]
+                                buf_parts.append(take)
+                                buf_chars += len(take)
+                                pos += len(take)
+                                if buf_chars >= segment_size:
+                                    yield "".join(buf_parts)
+                                    buf_parts.clear()
+                                    buf_chars = 0
+
+                    if buf_parts:
+                        yield "".join(buf_parts)
+                        buf_parts.clear()
+
+                    if total_bases == 0:
+                        if pending_header is not None:
+                            raise EmptySequenceError(
+                                f"FASTA record '{rec_meta.identifier}' contains no sequence data",
+                                file_path=str(self.file_path),
+                                line_number=hdr_line,
+                            )
+                        raise EmptySequenceError(
+                            f"FASTA record '{rec_meta.identifier}' at end of file contains no sequence data",
+                            file_path=str(self.file_path),
+                            line_number=hdr_line,
+                        )
+
+                seg_gen = _segment_generator()
+                yield meta, seg_gen
+                # Ensure inner generator reaches next header/EOF if caller stopped early
+                for _ in seg_gen:
+                    pass
+
+    def stream_records(self) -> Generator[FastaRecord, None, None]:
+        """Yields parsed and normalized FastaRecord objects one by one.
+
+        Note: Materializes the active chromosome's string sequence in memory.
+        For bounded-memory chromosome processing, prefer `stream_record_streams()`
+        or `stream_chromosomes()`.
+
+        Yields:
+            FastaRecord instances containing identifier, normalized sequence, and description.
+        """
+        for meta, segments in self.stream_record_streams():
+            yield FastaRecord(
+                identifier=meta.identifier,
+                sequence="".join(segments),
+                description=meta.description,
             )
 
     def read_records(self) -> List[FastaRecord]:
@@ -177,33 +235,146 @@ class FastaReader:
         self,
         chunk_size: int = 10_000_000,
     ) -> Generator[Tuple[str, Generator[str, None, None]], None, None]:
-        """Streams sequence chunks per chromosome to avoid memory bloat.
+        """Streams sequence slices per chromosome with bounded memory.
 
-        For large genomes (e.g. human chromosomes ~50-250 Mbp), this yields
-        an inner generator producing sequence slices of `chunk_size` characters,
-        enforcing a peak memory footprint under 100 MB.
+        Validates all records incrementally line-by-line while indexing byte-offset
+        boundaries, then yields `(chromosome_id, chunk_generator)` where each inner
+        generator streams at most `chunk_size` characters in RAM at a time—even if
+        callers materialize the outer tuple list via `list(stream_chromosomes())`.
 
         Args:
             chunk_size: Number of base pairs per chunk slice.
 
         Yields:
-            Tuples of (chromosome_identifier, chunk_generator).
+            Tuples of `(chromosome_identifier, chunk_generator)`.
         """
-        def make_chunk_generator(record: FastaRecord) -> Generator[str, None, None]:
-            seq_len = len(record.sequence)
-            for i in range(0, seq_len, chunk_size):
-                yield record.sequence[i : i + chunk_size]
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
 
-        for record in self.stream_records():
-            yield record.identifier, make_chunk_generator(record)
+        # Pass 1: incremental line-by-line validation and byte-range indexing (no chromosome strings kept)
+        record_spans: List[Tuple[str, int, int]] = []
+        current_id: Optional[str] = None
+        header_line_num = 0
+        seq_start_offset = 0
+        seq_end_offset = 0
+        current_seq_len = 0
+
+        with self._open_binary_file() as handle:
+            line_num = 0
+            while True:
+                line_start_offset = handle.tell()
+                raw_bytes = handle.readline()
+                if not raw_bytes:
+                    break
+                line_num += 1
+                line = raw_bytes.decode("utf-8", errors="strict").strip()
+
+                if not line or line.startswith(("#", ";")):
+                    continue
+
+                if line.startswith(">"):
+                    if current_id is not None:
+                        if current_seq_len == 0:
+                            raise EmptySequenceError(
+                                f"FASTA record '{current_id}' contains no sequence data",
+                                file_path=str(self.file_path),
+                                line_number=header_line_num,
+                            )
+                        record_spans.append((current_id, seq_start_offset, line_start_offset))
+
+                    identifier, _ = SequenceValidator.validate_header(
+                        line,
+                        line_number=line_num,
+                        file_path=str(self.file_path),
+                    )
+                    current_id = identifier
+                    header_line_num = line_num
+                    seq_start_offset = handle.tell()
+                    seq_end_offset = seq_start_offset
+                    current_seq_len = 0
+                else:
+                    if current_id is None:
+                        raise MalformedHeaderError(
+                            f"FASTA file must begin with a record header starting with '>': '{line[:40]}'",
+                            file_path=str(self.file_path),
+                            line_number=line_num,
+                        )
+                    normalized_line = self.normalizer.normalize(line)
+                    is_valid, err_msg = self.normalizer.validate(
+                        normalized_line,
+                        allow_ambiguity=self.allow_ambiguity,
+                    )
+                    if not is_valid:
+                        raise InvalidSequenceError(
+                            f"Invalid sequence in record '{current_id}': {err_msg}",
+                            file_path=str(self.file_path),
+                            line_number=line_num,
+                        )
+                    current_seq_len += len(normalized_line)
+                    seq_end_offset = handle.tell()
+
+            if current_id is not None:
+                if current_seq_len == 0:
+                    raise EmptySequenceError(
+                        f"FASTA record '{current_id}' at end of file contains no sequence data",
+                        file_path=str(self.file_path),
+                        line_number=header_line_num,
+                    )
+                record_spans.append((current_id, seq_start_offset, seq_end_offset))
+
+        if not record_spans:
+            raise EmptyFastaFileError(
+                f"FASTA file contains no sequence records: {self.file_path}",
+                file_path=str(self.file_path),
+            )
+
+        def _make_bounded_chunk_gen(start_off: int, end_off: int) -> Generator[str, None, None]:
+            with self._open_binary_file() as rhandle:
+                rhandle.seek(start_off)
+                buf_parts: List[str] = []
+                buf_len = 0
+                while rhandle.tell() < end_off:
+                    raw_b = rhandle.readline()
+                    if not raw_b:
+                        break
+                    text_line = raw_b.decode("utf-8", errors="strict").strip()
+                    if not text_line or text_line.startswith(("#", ";")):
+                        continue
+                    norm_seq = self.normalizer.normalize(text_line)
+                    if not norm_seq:
+                        continue
+                    buf_parts.append(norm_seq)
+                    buf_len += len(norm_seq)
+
+                    if buf_len >= chunk_size:
+                        buf = "".join(buf_parts)
+                        buf_parts.clear()
+                        pos = 0
+                        total = len(buf)
+                        while total - pos >= chunk_size:
+                            yield buf[pos : pos + chunk_size]
+                            pos += chunk_size
+                        rem = buf[pos:]
+                        buf_parts = [rem] if rem else []
+                        buf_len = len(rem)
+
+                if buf_parts:
+                    rem = "".join(buf_parts)
+                    if rem:
+                        yield rem
+
+        for chrom_id, start_off, end_off in record_spans:
+            yield chrom_id, _make_bounded_chunk_gen(start_off, end_off)
 
     def get_chromosome_lengths(self) -> dict[str, int]:
-        """Extracts sequence lengths for all records in the file.
+        """Extracts sequence lengths incrementally without retaining chromosome sequences.
 
         Returns:
             Dictionary mapping chromosome identifiers to length in base pairs.
         """
         lengths: dict[str, int] = {}
-        for record in self.stream_records():
-            lengths[record.identifier] = record.length
+        for meta, segments in self.stream_record_streams():
+            for _ in segments:
+                pass
+            lengths[meta.identifier] = meta.length
         return lengths
