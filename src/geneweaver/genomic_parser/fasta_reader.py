@@ -136,15 +136,54 @@ class FastaReader:
                     hdr_line: int = header_line_num,
                 ) -> Generator[str, None, None]:
                     nonlocal pending_header
-                    buf_parts: List[str] = []
+                    raw_lines: List[str] = []
+                    raw_line_nums: List[int] = []
                     buf_chars = 0
                     total_bases = 0
+                    normalizer = self.normalizer
+                    allow_ambig = self.allow_ambiguity
+
+                    def _flush_batch() -> Generator[str, None, None]:
+                        nonlocal buf_chars, total_bases
+                        if not raw_lines:
+                            return
+                        combined = "".join(raw_lines)
+                        normalized = normalizer.normalize(combined)
+                        is_valid, _ = normalizer.validate(
+                            normalized,
+                            allow_ambiguity=allow_ambig,
+                        )
+                        if not is_valid:
+                            for lnum, rline in zip(raw_line_nums, raw_lines):
+                                nline = normalizer.normalize(rline)
+                                ok, err_msg = normalizer.validate(
+                                    nline,
+                                    allow_ambiguity=allow_ambig,
+                                )
+                                if not ok:
+                                    raise InvalidSequenceError(
+                                        f"Invalid sequence in record '{rec_meta.identifier}': {err_msg}",
+                                        file_path=str(self.file_path),
+                                        line_number=lnum,
+                                    )
+                        raw_lines.clear()
+                        raw_line_nums.clear()
+                        buf_chars = 0
+                        n_len = len(normalized)
+                        if n_len:
+                            total_bases += n_len
+                            rec_meta.length = total_bases
+                            if n_len <= segment_size:
+                                yield normalized
+                            else:
+                                for pos in range(0, n_len, segment_size):
+                                    yield normalized[pos : pos + segment_size]
 
                     for line_num, raw_line in line_iter:
                         line = raw_line.strip()
-                        if not line or line.startswith(("#", ";")):
+                        if not line or line[0] in ("#", ";"):
                             continue
-                        if line.startswith(">"):
+                        if line[0] == ">":
                             ident, desc = SequenceValidator.validate_header(
                                 line,
                                 line_number=line_num,
@@ -153,37 +192,14 @@ class FastaReader:
                             pending_header = (line_num, ident, desc)
                             break
 
-                        normalized_line = self.normalizer.normalize(line)
-                        is_valid, err_msg = self.normalizer.validate(
-                            normalized_line,
-                            allow_ambiguity=self.allow_ambiguity,
-                        )
-                        if not is_valid:
-                            raise InvalidSequenceError(
-                                f"Invalid sequence in record '{rec_meta.identifier}': {err_msg}",
-                                file_path=str(self.file_path),
-                                line_number=line_num,
-                            )
+                        raw_lines.append(line)
+                        raw_line_nums.append(line_num)
+                        buf_chars += len(line)
+                        if buf_chars >= segment_size:
+                            yield from _flush_batch()
 
-                        if normalized_line:
-                            n_len = len(normalized_line)
-                            total_bases += n_len
-                            rec_meta.length = total_bases
-                            pos = 0
-                            while pos < n_len:
-                                space = segment_size - buf_chars
-                                take = normalized_line[pos : pos + space]
-                                buf_parts.append(take)
-                                buf_chars += len(take)
-                                pos += len(take)
-                                if buf_chars >= segment_size:
-                                    yield "".join(buf_parts)
-                                    buf_parts.clear()
-                                    buf_chars = 0
-
-                    if buf_parts:
-                        yield "".join(buf_parts)
-                        buf_parts.clear()
+                    if raw_lines:
+                        yield from _flush_batch()
 
                     if total_bases == 0:
                         if pending_header is not None:
