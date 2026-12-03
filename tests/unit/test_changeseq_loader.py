@@ -66,7 +66,14 @@ class TestCoordinateAndIdentifierHelpers:
         assert REFSEQ_TO_UCSC["NC_000001.11"] == "chr1"
         assert normalize_chromosome_to_ucsc("NC_000001.11") == "chr1"
         assert normalize_chromosome_to_ucsc("ref|NC_000001.11|:85401937-110297579") == "chr1"
+        assert normalize_chromosome_to_ucsc("NC_000001.11:85401937-110297579") == "chr1"
+        assert normalize_chromosome_to_ucsc("chr1") == "chr1"
+        assert normalize_chromosome_to_ucsc("chrX") == "chrX"
+        assert normalize_chromosome_to_ucsc("chrM") == "chrM"
         assert normalize_chromosome_to_ucsc("chr7") == "chr7"
+        assert normalize_chromosome_to_ucsc("chr1:1001-1300") == "chr1"
+        assert normalize_chromosome_to_ucsc("chrX:100-500") == "chrX"
+        assert normalize_chromosome_to_ucsc("chrM:1-200") == "chrM"
 
     def test_guide_id_normalization(self):
         assert normalize_guide_id("AAVS1_site_01") == "AAVS1_site_1"
@@ -174,3 +181,21 @@ class TestChangeSeqTable3LoadingAndClassification:
         bad_xlsx = _write_table3_xlsx(tmp_path / "ok.xlsx", [])
         with pytest.raises(KeyError, match="not found"):
             read_changeseq_table3_raw(bad_xlsx, sheet_name="NoSuchSheet")
+
+    def test_real_dataset_denominator_invariants(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        xlsx_path = repo_root / "data" / "raw" / "CHANGEseq" / "original" / "Supplementary_Tables_2_8.xlsx"
+        fasta_path = repo_root / "data" / "raw" / "GRCh38" / "chr1_region.fasta.fa"
+        if not xlsx_path.exists() or not fasta_path.exists():
+            pytest.skip("Real CHANGE-seq workbook or GRCh38 chr1_region FASTA not present")
+
+        ds = load_changeseq_table3(xlsx_path, reference_fasta=fasta_path)
+        assert ds.total_records == 202_043
+        assert ds.classification_counts[RecordClassification.VALID_GAPLESS] == 1_273
+        assert ds.classification_counts[RecordClassification.DNA_BULGE] == 49
+        assert ds.classification_counts[RecordClassification.RNA_BULGE] == 15
+        assert ds.classification_counts[RecordClassification.PARTIAL_BOUNDARY_OVERLAP] == 1
+        assert ds.classification_counts[RecordClassification.OUT_OF_REGION] == 200_705
+        assert len(ds.unique_guides_in_valid_gapless()) == 97
+        assert len(ds.recoverable_records(STRICT_PROFILE)) == 82
+        assert len(ds.recoverable_records(RELAXED_PROFILE)) == 973

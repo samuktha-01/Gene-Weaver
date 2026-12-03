@@ -241,3 +241,147 @@ class TestPredictionComparator:
         assert comp.recovered_count == 1
         assert comp.missed_count == 0
         assert len(comp.excluded_out_of_profile_records) == 1
+
+    def test_standalone_normalize_predictions_parses_offset_without_metadata(self):
+        # 1) Offset-bearing RefSeq header without fasta_records/reference_region
+        refseq_hit_fwd = _make_hit("ref|NC_000001.11|:1001-2000", 10, Strand.FORWARD, "GTCACCAATCCTGTCCCTAGTGG", 0, 0, 100.0)
+        refseq_hit_rev = _make_hit("ref|NC_000001.11|:1001-2000", 50, Strand.REVERSE, "ATCACCAATCCTGTCCCTAGCGG", 1, 0, 80.0)
+        # 2) UCSC sliced header without metadata
+        ucsc_slice_hit = _make_hit("chr1:1001-2000", 20, Strand.FORWARD, "GTCACCAATCCTGTCCCTAGAGG", 0, 0, 100.0)
+        # 3) Full-chromosome header without range suffix (offset must remain 0 -> 1-based pos + 1)
+        full_chr_hit = _make_hit("NC_000001.11", 10, Strand.FORWARD, "GTCACCAATCCTGTCCCTAGTGG", 0, 0, 100.0)
+
+        norm_refseq = normalize_predictions("g1", [refseq_hit_fwd, refseq_hit_rev])
+        assert norm_refseq[0].chromosome_ucsc == "chr1"
+        assert (norm_refseq[0].full_window_start_1based, norm_refseq[0].full_window_end_1based) == (1011, 1033)
+        assert (norm_refseq[1].full_window_start_1based, norm_refseq[1].full_window_end_1based) == (1051, 1073)
+
+        norm_ucsc = normalize_predictions("g1", [ucsc_slice_hit])
+        assert norm_ucsc[0].chromosome_ucsc == "chr1"
+        assert (norm_ucsc[0].full_window_start_1based, norm_ucsc[0].full_window_end_1based) == (1021, 1043)
+
+        norm_full = normalize_predictions("g1", [full_chr_hit])
+        assert norm_full[0].chromosome_ucsc == "chr1"
+        assert (norm_full[0].full_window_start_1based, norm_full[0].full_window_end_1based) == (11, 33)
+
+    def test_standalone_normalize_predictions_on_real_chr1_region_fasta(self):
+        from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+        repo_root = Path(__file__).resolve().parents[2]
+        fasta_path = repo_root / "data" / "raw" / "GRCh38" / "chr1_region.fasta.fa"
+        if not fasta_path.exists():
+            pytest.skip("Real GRCh38 chr1_region FASTA not present")
+
+        res = CPUPipeline().run(
+            PipelineConfig(
+                fasta_path=fasta_path,
+                guide_sequence="GGTGAGGGAGGAGAGATGCC",
+                max_mismatches=4,
+                max_seed_mismatches=2,
+                canonical_pam_only=True,
+                filter_incompatible_pam=True,
+                top_k=None,
+            )
+        )
+        assert len(res.hits) > 0
+
+        # Standalone call without fasta_records or reference_region must still emit chr1_region genomic coordinates
+        standalone = normalize_predictions("AAVS1_site_11", res)
+        explicit_ref = normalize_predictions(
+            "AAVS1_site_11",
+            res,
+            reference_region=ReferenceRegion("chr1", "NC_000001.11", 85401937, 110297579),
+        )
+        assert standalone == explicit_ref
+        for pred in standalone:
+            assert pred.chromosome_ucsc == "chr1"
+            assert 85401937 <= pred.full_window_start_1based < pred.full_window_end_1based <= 110297579
+            assert pred.full_window_end_1based - pred.full_window_start_1based + 1 == 23
+
+    def test_tie_breaker_and_candidate_ranker_parity(self):
+        from geneweaver.scoring.candidate_ranker import CandidateRanker
+
+        chrom = "ref|NC_000001.11|:1001-2000"
+        seq = "GTCACCAATCCTGTCCCTAGTGG"
+        # Same score=50.0 across different mismatch counts, seed counts, positions, and strands
+        h_mm2_seed1_fwd = _make_hit(chrom, 40, Strand.FORWARD, seq, mm_count=2, seed_mm=1, score=50.0)
+        h_mm2_seed0_rev = _make_hit(chrom, 40, Strand.REVERSE, seq, mm_count=2, seed_mm=0, score=50.0)
+        h_mm1_seed1_rev = _make_hit(chrom, 80, Strand.REVERSE, seq, mm_count=1, seed_mm=1, score=50.0)
+        h_mm1_seed1_fwd = _make_hit(chrom, 80, Strand.FORWARD, seq, mm_count=1, seed_mm=1, score=50.0)
+        # Same chrom, same mm/seed/score=50.0, different start (40 vs 60)
+        h_mm1_seed1_early = _make_hit(chrom, 40, Strand.REVERSE, seq, mm_count=1, seed_mm=1, score=50.0)
+
+        unsorted = [
+            h_mm2_seed1_fwd,
+            h_mm1_seed1_rev,
+            h_mm2_seed0_rev,
+            h_mm1_seed1_fwd,
+            h_mm1_seed1_early,
+        ]
+        ranked_res = CandidateRanker().rank(unsorted)
+
+        # Both unsorted list and CandidateRankingResult must yield identical rank order matching CandidateRanker
+        from_unsorted = normalize_predictions("g1", unsorted)
+        from_ranked = normalize_predictions("g1", ranked_res)
+
+        assert from_unsorted == from_ranked
+        expected_sig = [
+            (h.mismatch_count, h.seed_mismatches, h.protospacer_start + 1001, h.strand.sign)
+            for h in ranked_res.hits
+        ]
+        # Verify via full window + mismatch/seed/strand
+        observed_sig = [
+            (
+                p.mismatch_count,
+                p.seed_mismatches,
+                p.full_window_start_1based if p.strand == "+" else p.full_window_start_1based + 3,
+                p.strand,
+            )
+            for p in from_unsorted
+        ]
+        assert observed_sig == expected_sig
+        assert [p.rank for p in from_unsorted] == [1, 2, 3, 4, 5]
+        # Verify at offset 80 (reverse protospacer starts at 80+3+1001 vs forward at 80+1001)
+        assert from_unsorted[0].strand == "-" and from_unsorted[0].full_window_start_1based == 1041
+        assert from_unsorted[1].strand == "+" and from_unsorted[1].full_window_start_1based == 1081
+        assert from_unsorted[2].strand == "-" and from_unsorted[2].full_window_start_1based == 1081
+
+    def test_coordinate_metadata_precedence_rules(self):
+        seq = "GTCACCAATCCTGTCCCTAGTGG"
+        embedded_refseq_hit = _make_hit("ref|NC_000001.11|:1001-2000", 10, Strand.FORWARD, seq, 0, 0, 100.0)
+        embedded_ucsc_hit = _make_hit("chr1:1001-2000", 10, Strand.FORWARD, seq, 0, 0, 100.0)
+        other_chrom_hit = _make_hit("chr2:3001-4000", 10, Strand.FORWARD, seq, 0, 0, 100.0)
+        full_chr_hit = _make_hit("NC_000001.11", 10, Strand.FORWARD, seq, 0, 0, 100.0)
+
+        explicit_region = ReferenceRegion("chr1", "NC_000001.11", 7001, 8000)
+        explicit_fasta_records = {
+            "ref|NC_000001.11|:1001-2000": FastaRecordMetadata("ref|NC_000001.11|:5001-6000", length=1000)
+        }
+
+        # 1. Matching explicit fasta_records takes precedence over ReferenceRegion and embedded offset
+        p_meta = normalize_predictions(
+            "g1",
+            [embedded_refseq_hit],
+            fasta_records=explicit_fasta_records,
+            reference_region=explicit_region,
+        )[0]
+        assert (p_meta.full_window_start_1based, p_meta.full_window_end_1based) == (5011, 5033)
+
+        # 2. Explicit ReferenceRegion overrides embedded :start-end when matching fasta_records is absent
+        p_reg_refseq = normalize_predictions("g1", [embedded_refseq_hit], reference_region=explicit_region)[0]
+        p_reg_ucsc = normalize_predictions("g1", [embedded_ucsc_hit], reference_region=explicit_region)[0]
+        assert (p_reg_refseq.full_window_start_1based, p_reg_refseq.full_window_end_1based) == (7011, 7033)
+        assert (p_reg_ucsc.full_window_start_1based, p_reg_ucsc.full_window_end_1based) == (7011, 7033)
+
+        # Unrelated chromosome still falls back to its own embedded offset rather than non-matching chr1 region
+        p_other_chr = normalize_predictions("g1", [other_chrom_hit], reference_region=explicit_region)[0]
+        assert p_other_chr.chromosome_ucsc == "chr2"
+        assert (p_other_chr.full_window_start_1based, p_other_chr.full_window_end_1based) == (3011, 3033)
+
+        # 3. Embedded :start-end is used when both fasta_records and ReferenceRegion are absent
+        p_emb = normalize_predictions("g1", [embedded_refseq_hit])[0]
+        assert (p_emb.full_window_start_1based, p_emb.full_window_end_1based) == (1011, 1033)
+
+        # 4. Full-chromosome identifier without embedded coordinates retains zero offset
+        p_full = normalize_predictions("g1", [full_chr_hit])[0]
+        assert (p_full.full_window_start_1based, p_full.full_window_end_1based) == (11, 33)

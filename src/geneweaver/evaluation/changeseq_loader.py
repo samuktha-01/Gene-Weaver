@@ -90,7 +90,7 @@ def normalize_chromosome_to_ucsc(
     if clean in lookup:
         return lookup[clean]
     if clean.startswith("chr"):
-        return clean
+        return clean.split(":", 1)[0]
     if ":" in clean and "NC_" in clean:
         match = re.search(r"(NC_\d+\.\d+)", clean)
         if match and match.group(1) in lookup:

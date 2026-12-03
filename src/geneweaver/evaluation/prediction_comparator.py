@@ -129,6 +129,7 @@ def normalize_predictions(
     refseq_to_ucsc: Mapping[str, str] = REFSEQ_TO_UCSC,
 ) -> Tuple[NormalizedPrediction, ...]:
     """Converts GeneWeaver predictions into normalized full-window 1-based prediction objects."""
+    preserve_input_order = isinstance(predictions, (PipelineResult, CandidateRankingResult))
     if isinstance(predictions, PipelineResult):
         items: Sequence[Any] = predictions.hits
     elif isinstance(predictions, CandidateRankingResult):
@@ -173,10 +174,24 @@ def normalize_predictions(
             )
         return tuple(normalized)
 
-    # ScoredCandidateHit sequence
-    sorted_hits = sorted(items, key=lambda h: (-h.score, h.chromosome, h.protospacer_start))
+    # Preserve CandidateRanker order for PipelineResult/CandidateRankingResult; otherwise reproduce its 6-tuple sort
+    ordered_hits = (
+        items
+        if preserve_input_order
+        else sorted(
+            items,
+            key=lambda h: (
+                -h.score,
+                h.mismatch_count,
+                h.seed_mismatches,
+                h.chromosome,
+                h.protospacer_start,
+                h.strand.sign,
+            ),
+        )
+    )
     out: List[NormalizedPrediction] = []
-    for idx, hit in enumerate(sorted_hits, start=1):
+    for idx, hit in enumerate(ordered_hits, start=1):
         rec_meta = fasta_records.get(hit.chromosome) if fasta_records else None
         if rec_meta is None and reference_region is not None:
             hit_ucsc = normalize_chromosome_to_ucsc(
@@ -187,6 +202,14 @@ def normalize_predictions(
                 rec_meta = FastaRecordMetadata(
                     identifier=f"{reference_region.refseq_accession}:{reference_region.start_1based}-{reference_region.end_1based}",
                     length=reference_region.end_1based - reference_region.start_0based,
+                )
+        if rec_meta is None:
+            fallback_meta = FastaRecordMetadata(identifier=hit.chromosome)
+            if fallback_meta.coordinates is not None:
+                s_1, e_1 = fallback_meta.coordinates
+                rec_meta = FastaRecordMetadata(
+                    identifier=hit.chromosome,
+                    length=max(1, e_1 - s_1 + 1),
                 )
 
         coords = ResultExporter.calculate_genomic_coordinates(hit, rec_meta)

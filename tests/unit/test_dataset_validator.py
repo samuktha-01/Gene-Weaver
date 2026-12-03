@@ -66,3 +66,29 @@ class TestDatasetValidator:
         assert len(report.parity_mismatches) == 1
         assert report.parity_mismatches[0].source_row == 4
         assert not report.is_parity_clean
+
+    def test_sequence_parity_on_ucsc_sliced_fasta_header(self, tmp_path: Path):
+        fwd_target = "GTCACCAATCCTGTCCCTAGTGG"  # 23 nt at [10, 33) -> 1-based [1011, 1033]
+        rev_target = "AAACCCGGGTTTAAACCCGGTGG"  # 23 nt at [60, 83) -> 1-based [1061, 1083]
+        seq_list = ["A"] * 200
+        for i, ch in enumerate(fwd_target):
+            seq_list[10 + i] = ch
+        for i, ch in enumerate(reverse_complement(rev_target)):
+            seq_list[60 + i] = ch
+        fasta_path = tmp_path / "ucsc_chr1_slice.fa"
+        fasta_path.write_text(
+            ">chr1:1001-1200 synthetic ucsc region\n" + "".join(seq_list) + "\n",
+            encoding="utf-8",
+        )
+
+        tgt = "GTCACCAATCCTGTCCCTAGNGG"
+        rows = [
+            RawChangeSeqRecord(2, "chr1", 1010, 1033, "g1", 100, "+", fwd_target, "chr1:1011-1033:+", 0, tgt),
+            RawChangeSeqRecord(3, "chr1", 1060, 1083, "g1", 80, "-", rev_target, "chr1:1061-1083:-", 6, tgt),
+        ]
+        ds = normalize_records(rows)
+        report = validate_changeseq_dataset(ds, reference_fasta=fasta_path)
+
+        assert report.parity_checked == 2
+        assert report.parity_matched == 2
+        assert report.is_parity_clean
