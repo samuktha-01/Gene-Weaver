@@ -55,9 +55,22 @@ def test_dashboard_input_config_validates_and_converts(tmp_path: Path) -> None:
     pipeline_cfg = cfg.to_pipeline_config()
     assert pipeline_cfg.fasta_path == fasta
     assert pipeline_cfg.guide_sequence == "GAGTCCGAGCAGAAGAAGAA"
-    assert pipeline_cfg.output_csv == out_dir / "geneweaver_results.csv"
-    assert pipeline_cfg.output_json == out_dir / "geneweaver_results.json"
-    assert pipeline_cfg.output_manifest == out_dir / "geneweaver_manifest.json"
+    assert pipeline_cfg.output_csv is not None
+    assert pipeline_cfg.output_json is not None
+    assert pipeline_cfg.output_manifest is not None
+    assert pipeline_cfg.output_csv.parent == out_dir.resolve()
+    assert pipeline_cfg.output_json.parent == out_dir.resolve()
+    assert pipeline_cfg.output_manifest.parent == out_dir.resolve()
+    assert pipeline_cfg.output_csv.name.endswith(".csv")
+    assert pipeline_cfg.output_json.name.endswith(".json")
+    assert pipeline_cfg.output_manifest.name.endswith("_manifest.json")
+    assert "GAGTCCGAGC" in pipeline_cfg.output_csv.name
+
+    # Repeated conversions generate unique filenames so prior runs are never overwritten
+    second_cfg = cfg.to_pipeline_config()
+    assert second_cfg.output_csv != pipeline_cfg.output_csv
+    assert second_cfg.output_json != pipeline_cfg.output_json
+    assert second_cfg.output_manifest != pipeline_cfg.output_manifest
 
 
 def test_dashboard_input_config_rejects_invalid_fields(tmp_path: Path) -> None:

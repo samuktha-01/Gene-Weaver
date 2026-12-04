@@ -270,8 +270,14 @@ class DashboardScreen(Screen[None]):
                 f"{len(event.candidate_rows):,} candidate(s) retained.",
                 level="INFO",
             )
-            for out_path in event.output_paths:
-                self._append_log(f"Exported artifact: {out_path}", level="INFO")
+            if event.output_paths:
+                for out_path in event.output_paths:
+                    self._append_log(f"Exported artifact: {out_path}", level="INFO")
+            else:
+                self._append_log(
+                    "No CSV/JSON/Manifest files written (export options disabled).",
+                    level="WARN",
+                )
 
         elif event.status == PipelineStatus.CANCELLED:
             self.last_result = None
@@ -287,8 +293,14 @@ class DashboardScreen(Screen[None]):
             )
 
         else:
-            self.last_result = None
+            self.last_result = event.result
             self.last_error = event.error_message or "Pipeline execution failed."
+            if event.metrics is not None:
+                self.query_one("#metrics-panel", LiveMetricsPanel).update_metrics(event.metrics)
+            if event.candidate_rows:
+                self.query_one("#results-panel", CandidateResultsPanel).update_rows(event.candidate_rows)
+            for out_path in event.output_paths:
+                self._append_log(f"Exported partial artifact: {out_path}", level="INFO")
             stage_panel.update_stages(
                 event.stages,
                 self.last_error,

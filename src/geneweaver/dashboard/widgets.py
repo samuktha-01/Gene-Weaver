@@ -121,19 +121,20 @@ class InputConfigPanel(Vertical):
                 yield Static("Search Reverse Strand", classes="switch-label")
                 yield Switch(value=True, id="switch-reverse-strand")
 
-            yield Static("Output Directory (Optional)", classes="field-label")
+            yield Static("Output Directory", classes="field-label")
             yield Input(
-                placeholder="Optional folder for CSV / JSON / Manifest",
+                value="outputs",
+                placeholder="Folder for CSV / JSON / Manifest",
                 id="input-output-dir",
             )
 
             with Horizontal(classes="switch-row"):
                 yield Static("Export CSV", classes="switch-label")
-                yield Switch(value=False, id="switch-export-csv")
+                yield Switch(value=True, id="switch-export-csv")
 
             with Horizontal(classes="switch-row"):
                 yield Static("Export JSON", classes="switch-label")
-                yield Switch(value=False, id="switch-export-json")
+                yield Switch(value=True, id="switch-export-json")
 
             with Horizontal(classes="switch-row"):
                 yield Static("Export Run Manifest", classes="switch-label")
@@ -210,9 +211,9 @@ class InputConfigPanel(Vertical):
         self.query_one("#input-seed-mm", Input).value = "2"
         self.query_one("#switch-canonical-pam", Switch).value = False
         self.query_one("#switch-reverse-strand", Switch).value = True
-        self.query_one("#input-output-dir", Input).value = ""
-        self.query_one("#switch-export-csv", Switch).value = False
-        self.query_one("#switch-export-json", Switch).value = False
+        self.query_one("#input-output-dir", Input).value = "outputs"
+        self.query_one("#switch-export-csv", Switch).value = True
+        self.query_one("#switch-export-json", Switch).value = True
         self.query_one("#switch-export-manifest", Switch).value = False
         self.show_validation_errors(())
 
@@ -283,7 +284,8 @@ class LiveMetricsPanel(Vertical):
             f"Windows Evaluated   : {format_optional_int(metrics.total_windows_evaluated)}",
             f"Raw Candidates      : {format_optional_int(metrics.raw_candidates_detected)}",
             f"PAM-Compatible      : {format_optional_int(metrics.pam_compatible_candidates)}",
-            f"Scored Candidates   : {format_optional_int(metrics.total_scored_candidates)}",
+            f"Scored / Retained   : {format_optional_int(metrics.total_scored_candidates)} / "
+            f"{format_optional_int(metrics.retained_candidates)}",
             f"On-Target / Off-Tgt : {format_optional_int(metrics.on_target_candidates)} / "
             f"{format_optional_int(metrics.off_target_candidates)}",
             f"Avg Seed Mismatches : {format_optional_float(metrics.avg_seed_mismatches, 2)}",

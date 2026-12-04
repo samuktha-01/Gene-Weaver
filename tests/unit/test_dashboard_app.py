@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import json
 from pathlib import Path
 import threading
 import time
@@ -10,7 +12,7 @@ from typing import Callable, Optional
 
 import pytest
 from textual.containers import VerticalScroll
-from textual.widgets import Button, DataTable, Input, ProgressBar, Select, Static
+from textual.widgets import Button, DataTable, Input, ProgressBar, Select, Static, Switch
 
 from geneweaver.dashboard.app import GeneWeaverApp, main
 from geneweaver.dashboard.dashboard_models import PipelineStatus
@@ -83,6 +85,7 @@ async def test_dashboard_runs_real_pipeline_and_resets(tmp_path: Path) -> None:
         screen.query_one("#input-guide", Input).value = "GAGTCCGAGCAGAAGAAGAA"
         screen.query_one("#input-max-mm", Input).value = "2"
         screen.query_one("#input-seed-mm", Input).value = "2"
+        screen.query_one("#input-output-dir", Input).value = str(tmp_path / "ui_out")
 
         await pilot.click("#btn-run")
         await _wait_for_status(app, (PipelineStatus.COMPLETED, PipelineStatus.FAILED))
@@ -91,6 +94,8 @@ async def test_dashboard_runs_real_pipeline_and_resets(tmp_path: Path) -> None:
         assert screen.status == PipelineStatus.COMPLETED
         assert screen.last_result is not None
         assert screen.last_error is None
+        assert screen.last_result.csv_path is not None and screen.last_result.csv_path.is_file()
+        assert screen.last_result.json_path is not None and screen.last_result.json_path.is_file()
 
         table = screen.query_one("#results-table", DataTable)
         assert table.row_count >= 2
@@ -299,6 +304,7 @@ async def test_dashboard_relative_windows_fasta_and_guide_populated_succeeds(
 
         screen.query_one("#input-fasta", Input).value = r"genomes\win_rel.fa"
         screen.query_one("#input-guide", Input).value = "GAGTCCGAGCAGAAGAAGAA"
+        screen.query_one("#input-output-dir", Input).value = str(tmp_path / "rel_out")
 
         await pilot.click("#btn-run")
         await _wait_for_status(app, (PipelineStatus.COMPLETED, PipelineStatus.FAILED))
@@ -309,3 +315,97 @@ async def test_dashboard_relative_windows_fasta_and_guide_populated_succeeds(
         assert screen.status == PipelineStatus.COMPLETED
         assert screen.last_result is not None
         assert len(screen.last_result.hits) >= 2
+
+
+@pytest.mark.asyncio
+async def test_dashboard_exports_csv_json_and_preserves_repeated_runs(tmp_path: Path) -> None:
+    fasta = _write_synthetic_fasta(tmp_path / "export_ui.fa")
+    out_dir = tmp_path / "outputs"
+    app = GeneWeaverApp()
+
+    async with app.run_test(size=(150, 45)) as pilot:
+        await pilot.pause()
+        screen = app.dashboard_screen
+
+        # Default UI export state writes CSV + JSON automatically
+        assert screen.query_one("#input-output-dir", Input).value == "outputs"
+        assert screen.query_one("#switch-export-csv", Switch).value is True
+        assert screen.query_one("#switch-export-json", Switch).value is True
+
+        screen.query_one("#input-fasta", Input).value = str(fasta)
+        screen.query_one("#input-guide", Input).value = "GAGTCCGAGCAGAAGAAGAA"
+        screen.query_one("#input-output-dir", Input).value = str(out_dir)
+
+        await pilot.click("#btn-run")
+        await _wait_for_status(app, (PipelineStatus.COMPLETED, PipelineStatus.FAILED))
+        await pilot.pause()
+
+        assert screen.status == PipelineStatus.COMPLETED
+        assert screen.last_result is not None
+        first_csv = screen.last_result.csv_path
+        first_json = screen.last_result.json_path
+        assert first_csv is not None and first_csv.is_file()
+        assert first_json is not None and first_json.is_file()
+
+        log_panel = screen.query_one("#log-panel", ExecutionLogPanel)
+        assert any(str(first_csv) in line for line in log_panel.log_lines)
+        assert any(str(first_json) in line for line in log_panel.log_lines)
+
+        with open(first_csv, mode="rt", encoding="utf-8", newline="") as handle:
+            csv_rows = list(csv.DictReader(handle))
+        assert len(csv_rows) == screen.last_result.statistics.retained_candidates
+
+        json_data = json.loads(first_json.read_text(encoding="utf-8"))
+        assert json_data["metadata"]["guide_sequence"] == "GAGTCCGAGCAGAAGAAGAA"
+        assert json_data["statistics"]["retained_candidates"] == screen.last_result.statistics.retained_candidates
+        assert len(json_data["results"]) == len(screen.last_result.hits)
+
+        # Second run writes new files without overwriting first run's CSV/JSON
+        await pilot.click("#btn-run")
+        await _wait_for_status(app, (PipelineStatus.COMPLETED, PipelineStatus.FAILED))
+        await pilot.pause()
+
+        assert screen.status == PipelineStatus.COMPLETED
+        assert len(list(out_dir.glob("*.csv"))) == 2
+        assert len(list(out_dir.glob("*.json"))) == 2
+
+
+@pytest.mark.asyncio
+async def test_dashboard_export_failure_does_not_claim_success(tmp_path: Path) -> None:
+    from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+    fasta = _write_synthetic_fasta(tmp_path / "fail_export.fa")
+    out_dir = tmp_path / "missing_out"
+    baseline_result = CPUPipeline().run(
+        PipelineConfig(fasta_path=fasta, guide_sequence="GAGTCCGAGCAGAAGAAGAA")
+    )
+
+    class _UnpersistedExportPipeline:
+        def run(
+            self,
+            pipeline_config: object,
+            progress_callback: Optional[Callable[[str, float], None]] = None,
+        ) -> object:
+            if progress_callback is not None:
+                progress_callback("Exporting results...", 95.0)
+            return baseline_result
+
+    app = GeneWeaverApp(pipeline_factory=_UnpersistedExportPipeline)  # type: ignore[arg-type]
+    async with app.run_test(size=(150, 45)) as pilot:
+        await pilot.pause()
+        screen = app.dashboard_screen
+
+        screen.query_one("#input-fasta", Input).value = str(fasta)
+        screen.query_one("#input-guide", Input).value = "GAGTCCGAGCAGAAGAAGAA"
+        screen.query_one("#input-output-dir", Input).value = str(out_dir)
+
+        await pilot.click("#btn-run")
+        await _wait_for_status(app, (PipelineStatus.COMPLETED, PipelineStatus.FAILED))
+        await pilot.pause()
+
+        assert screen.status == PipelineStatus.FAILED
+        assert screen.last_error is not None
+        assert "exporter returned no file path" in screen.last_error
+        log_panel = screen.query_one("#log-panel", ExecutionLogPanel)
+        assert not any("Exported artifact:" in line for line in log_panel.log_lines)
+        assert any("failed" in line.lower() for line in log_panel.log_lines)

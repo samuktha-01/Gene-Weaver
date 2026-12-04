@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import json
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -55,6 +57,85 @@ def test_worker_executes_real_cpu_pipeline_and_exports(tmp_path: Path) -> None:
     assert events[0].percent == 0.0
     assert events[-1].percent == 100.0
     assert all(st.status == StageStatus.COMPLETED for st in completion.stages)
+
+    # Verify exported CSV & JSON content matches PipelineResult statistics and ranked hits
+    csv_path = completion.result.csv_path
+    json_path = completion.result.json_path
+    assert csv_path is not None and csv_path.is_file()
+    assert json_path is not None and json_path.is_file()
+
+    with open(csv_path, mode="rt", encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+    assert len(csv_rows) == completion.result.statistics.retained_candidates == len(completion.candidate_rows)
+
+    json_payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert json_payload["metadata"]["guide_sequence"] == "GAGTCCGAGCAGAAGAAGAA"
+    assert json_payload["statistics"]["total_scored_candidates"] == completion.result.statistics.total_scored_candidates
+    assert json_payload["statistics"]["retained_candidates"] == completion.result.statistics.retained_candidates
+    assert len(json_payload["results"]) == len(completion.candidate_rows)
+
+
+def test_worker_repeated_runs_do_not_overwrite_previous_results(tmp_path: Path) -> None:
+    fasta = _write_synthetic_fasta(tmp_path / "repeat.fa")
+    out_dir = tmp_path / "out"
+    config = DashboardInputConfig(
+        fasta_path=str(fasta),
+        guide_sequence="GAGTCCGAGCAGAAGAAGAA",
+        max_mismatches=2,
+        max_seed_mismatches=2,
+        output_dir=str(out_dir),
+        export_csv=True,
+        export_json=True,
+    )
+
+    adapter = PipelineRunnerAdapter()
+    first = adapter.execute_run(config)
+    second = adapter.execute_run(config)
+
+    assert first.status == PipelineStatus.COMPLETED
+    assert second.status == PipelineStatus.COMPLETED
+    assert set(first.output_paths).isdisjoint(set(second.output_paths))
+    csv_files = sorted(out_dir.glob("*.csv"))
+    json_files = sorted(out_dir.glob("*.json"))
+    assert len(csv_files) == 2
+    assert len(json_files) == 2
+
+
+def test_worker_reports_failure_when_requested_export_file_missing(tmp_path: Path) -> None:
+    from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+
+    fasta = _write_synthetic_fasta(tmp_path / "missing_export.fa")
+    out_dir = tmp_path / "out"
+    config = DashboardInputConfig(
+        fasta_path=str(fasta),
+        guide_sequence="GAGTCCGAGCAGAAGAAGAA",
+        output_dir=str(out_dir),
+        export_csv=True,
+        export_json=True,
+    )
+
+    # Real pipeline computes result, but simulate missing output file persistence
+    real_result = CPUPipeline().run(
+        PipelineConfig(fasta_path=fasta, guide_sequence="GAGTCCGAGCAGAAGAAGAA")
+    )
+
+    class _NoFileExportPipeline:
+        def run(
+            self,
+            pipeline_config: object,
+            progress_callback: Optional[Callable[[str, float], None]] = None,
+        ) -> object:
+            return real_result  # csv_path=None, json_path=None despite requested exports
+
+    adapter = PipelineRunnerAdapter(pipeline_factory=_NoFileExportPipeline)  # type: ignore[arg-type]
+    completion = adapter.execute_run(config)
+
+    assert completion.status == PipelineStatus.FAILED
+    assert completion.output_paths == ()
+    assert len(completion.export_errors) == 2
+    assert completion.error_message is not None
+    assert "CSV export requested" in completion.error_message
+    assert "JSON export requested" in completion.error_message
 
 
 def test_worker_prevents_duplicate_concurrent_runs() -> None:

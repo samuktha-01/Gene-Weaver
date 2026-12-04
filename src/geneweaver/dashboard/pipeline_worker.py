@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import threading
 import time
 from typing import Callable, List, Optional, Sequence
@@ -54,6 +55,7 @@ class PipelineCompletionEvent:
     result: Optional[PipelineResult] = None
     error_message: Optional[str] = None
     output_paths: Sequence[str] = ()
+    export_errors: Sequence[str] = ()
 
 
 def sanitize_log_message(message: str, max_length: int = 240) -> str:
@@ -186,10 +188,54 @@ class PipelineRunnerAdapter:
                 rss_fallback_mb=peak_rss_observed,
             )
             rows = build_candidate_rows(result.hits)
-            exported: List[str] = []
-            for p in (result.csv_path, result.json_path, result.manifest_path):
-                if p is not None:
-                    exported.append(str(p))
+
+            verified_outputs: List[str] = []
+            export_errors: List[str] = []
+            expected_exports = (
+                ("CSV", pipeline_config.output_csv, result.csv_path),
+                ("JSON", pipeline_config.output_json, result.json_path),
+                ("Manifest", pipeline_config.output_manifest, result.manifest_path),
+            )
+            for label, requested_path, reported_path in expected_exports:
+                if requested_path is None:
+                    continue
+                target_path = reported_path or requested_path
+                try:
+                    resolved_target = Path(target_path)
+                    if (
+                        reported_path is not None
+                        and resolved_target.is_file()
+                        and resolved_target.stat().st_size > 0
+                    ):
+                        verified_outputs.append(str(resolved_target))
+                    elif reported_path is None:
+                        export_errors.append(
+                            f"{label} export requested ({requested_path}) but exporter returned no file path."
+                        )
+                    else:
+                        export_errors.append(
+                            f"{label} export file missing or empty: {resolved_target}"
+                        )
+                except OSError as exc:
+                    export_errors.append(f"{label} export verification error ({target_path}): {exc}")
+
+            if export_errors:
+                return PipelineCompletionEvent(
+                    run_id=assigned_id,
+                    status=PipelineStatus.FAILED,
+                    elapsed_seconds=result.statistics.elapsed_seconds,
+                    stages=map_progress_to_stages(
+                        "Exporting results...",
+                        95.0,
+                        overall_status=PipelineStatus.FAILED,
+                    ),
+                    metrics=metrics,
+                    candidate_rows=rows,
+                    result=result,
+                    error_message="; ".join(export_errors),
+                    output_paths=tuple(verified_outputs),
+                    export_errors=tuple(export_errors),
+                )
 
             return PipelineCompletionEvent(
                 run_id=assigned_id,
@@ -203,7 +249,7 @@ class PipelineRunnerAdapter:
                 metrics=metrics,
                 candidate_rows=rows,
                 result=result,
-                output_paths=exported,
+                output_paths=tuple(verified_outputs),
             )
 
         except PipelineCancelledError as exc:

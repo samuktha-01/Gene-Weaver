@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+import re
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from uuid import uuid4
 
 from geneweaver.genomic_parser.exceptions import (
     EmptyFastaFileError,
@@ -53,6 +55,35 @@ def resolve_fasta_input_path(raw_path: str, project_root: Optional[Path] = None)
         return candidate.resolve()
 
     return normalized.resolve()
+
+
+def resolve_output_dir_path(raw_path: str, project_root: Optional[Path] = None) -> Path:
+    """Resolve export directory path cleanly against CWD or GeneWeaver project root."""
+    cleaned = _clean_path_text(raw_path)
+    normalized = Path(cleaned.replace("\\", "/"))
+    if normalized.is_absolute():
+        return normalized.resolve()
+
+    root = project_root if project_root is not None else PROJECT_ROOT
+    root_candidate = root / normalized
+    if root_candidate.exists():
+        return root_candidate.resolve()
+
+    return (Path.cwd() / normalized).resolve()
+
+
+def build_run_export_stem(fasta_path: Path, guide_sequence: str) -> str:
+    """Create a collision-free run-specific stem including FASTA name, guide prefix, and timestamp."""
+    fasta_name = fasta_path.name
+    for suffix in (".fasta.gz", ".fna.gz", ".fa.gz", ".fasta", ".fna", ".fa"):
+        if fasta_name.lower().endswith(suffix):
+            fasta_name = fasta_name[: -len(suffix)]
+            break
+    safe_fasta = re.sub(r"[^A-Za-z0-9._-]+", "_", fasta_name).strip("_") or "genome"
+    safe_guide = re.sub(r"[^ACGTU]+", "", guide_sequence.strip().upper())[:10] or "guide"
+    stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S")
+    token = uuid4().hex[:6]
+    return f"geneweaver_{safe_fasta[:24]}_{safe_guide}_{stamp}_{token}"
 
 
 class PipelineStatus(str, Enum):
@@ -115,9 +146,9 @@ class DashboardInputConfig:
     canonical_pam_only: bool = False
     search_reverse_strand: bool = True
     scoring_model: str = "hsu_zhang"
-    output_dir: Optional[str] = None
-    export_csv: bool = False
-    export_json: bool = False
+    output_dir: Optional[str] = "outputs"
+    export_csv: bool = True
+    export_json: bool = True
     export_manifest: bool = False
     top_k: Optional[int] = None
 
@@ -183,10 +214,18 @@ class DashboardInputConfig:
         if self.top_k is not None and self.top_k <= 0:
             errors.append(f"top_k must be a positive integer, got {self.top_k}.")
 
-        if (self.export_csv or self.export_json or self.export_manifest) and not (
-            self.output_dir and self.output_dir.strip()
-        ):
-            errors.append("Output directory is required when CSV, JSON, or Manifest export is enabled.")
+        if self.export_csv or self.export_json or self.export_manifest:
+            out_clean = _clean_path_text(self.output_dir or "")
+            if not out_clean:
+                errors.append(
+                    "Output directory is required when CSV, JSON, or Manifest export is enabled."
+                )
+            else:
+                resolved_out = resolve_output_dir_path(out_clean)
+                if resolved_out.exists() and not resolved_out.is_dir():
+                    errors.append(
+                        f"Output directory path points to an existing file: {resolved_out}"
+                    )
 
         return errors
 
@@ -196,22 +235,27 @@ class DashboardInputConfig:
         if errors:
             raise ValueError("; ".join(errors))
 
+        resolved_fasta = resolve_fasta_input_path(self.fasta_path)
+        clean_guide = self.guide_sequence.strip().upper()
+
         out_csv: Optional[Path] = None
         out_json: Optional[Path] = None
         out_manifest: Optional[Path] = None
 
-        if self.output_dir and self.output_dir.strip():
-            out_base = Path(self.output_dir.strip())
+        out_clean = _clean_path_text(self.output_dir or "")
+        if out_clean and (self.export_csv or self.export_json or self.export_manifest):
+            out_base = resolve_output_dir_path(out_clean)
+            run_stem = build_run_export_stem(resolved_fasta, clean_guide)
             if self.export_csv:
-                out_csv = out_base / "geneweaver_results.csv"
+                out_csv = out_base / f"{run_stem}.csv"
             if self.export_json:
-                out_json = out_base / "geneweaver_results.json"
+                out_json = out_base / f"{run_stem}.json"
             if self.export_manifest:
-                out_manifest = out_base / "geneweaver_manifest.json"
+                out_manifest = out_base / f"{run_stem}_manifest.json"
 
         return PipelineConfig(
-            fasta_path=resolve_fasta_input_path(self.fasta_path),
-            guide_sequence=self.guide_sequence.strip().upper(),
+            fasta_path=resolved_fasta,
+            guide_sequence=clean_guide,
             nuclease=self.nuclease.strip(),
             max_mismatches=self.max_mismatches,
             max_seed_mismatches=self.max_seed_mismatches,
@@ -236,6 +280,7 @@ class DashboardMetricsSnapshot:
     raw_candidates_detected: Optional[int] = None
     pam_compatible_candidates: Optional[int] = None
     total_scored_candidates: Optional[int] = None
+    retained_candidates: Optional[int] = None
     on_target_candidates: Optional[int] = None
     off_target_candidates: Optional[int] = None
     mismatch_distribution: Dict[int, int] = field(default_factory=dict)
@@ -269,6 +314,7 @@ class DashboardMetricsSnapshot:
             raw_candidates_detected=stats.raw_candidates_detected,
             pam_compatible_candidates=stats.pam_compatible_candidates,
             total_scored_candidates=stats.total_scored_candidates,
+            retained_candidates=stats.retained_candidates,
             on_target_candidates=stats.on_target_candidates,
             off_target_candidates=stats.off_target_candidates,
             mismatch_distribution=dict(stats.mismatch_distribution),
