@@ -39,7 +39,9 @@ from geneweaver.evaluation.dataset_validator import (
 )
 from geneweaver.evaluation.evaluation_metrics import (
     EvaluationReport,
+    PerGuideSpearmanMetric,
     StratifiedRecoveryMetric,
+    WithinGuideSpearmanSummary,
     compute_evaluation_metrics,
     compute_spearman_correlation,
 )
@@ -72,11 +74,13 @@ __all__ = [
     "NormalizedPrediction",
     "PAMCategory",
     "ParityMismatch",
+    "PerGuideSpearmanMetric",
     "RawChangeSeqRecord",
     "RecordClassification",
     "ReferenceRegion",
     "SequenceDiscrepancy",
     "StratifiedRecoveryMetric",
+    "WithinGuideSpearmanSummary",
     "check_fasta_sequence_parity",
     "classify_pam",
     "compare_predictions",

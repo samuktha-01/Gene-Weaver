@@ -146,8 +146,9 @@ class BatchEvaluationResult:
     relaxed_report: EvaluationReport
     total_elapsed_seconds: float
     peak_rss_mb: Optional[float]
-    peak_python_tracemalloc_mb: float
+    peak_python_tracemalloc_mb: Optional[float]
     limitations: Tuple[str, ...]
+    memory_telemetry_note: str = ""
     report_json_path: Optional[Path] = None
     report_csv_path: Optional[Path] = None
     report_md_path: Optional[Path] = None
@@ -179,7 +180,12 @@ class BatchEvaluationResult:
                 "guides_failed": self.guides_failed,
                 "total_elapsed_seconds": round(self.total_elapsed_seconds, 4),
                 "peak_rss_mb": round(self.peak_rss_mb, 2) if self.peak_rss_mb is not None else None,
-                "peak_python_tracemalloc_mb": round(self.peak_python_tracemalloc_mb, 2),
+                "peak_python_tracemalloc_mb": (
+                    round(self.peak_python_tracemalloc_mb, 2)
+                    if self.peak_python_tracemalloc_mb is not None
+                    else None
+                ),
+                "memory_telemetry_note": self.memory_telemetry_note,
             },
             "validation_report": self.validation_report.to_dict(),
             "strict_report": self.strict_report.to_dict(),
@@ -197,8 +203,17 @@ class BatchEvaluationResult:
             f"- **Reference FASTA**: `{self.reference_fasta_path}` (`{self.reference_region_label or 'full'}`)",
             f"- **Guides Discovered / Succeeded / Failed**: {self.guides_discovered} / {self.guides_succeeded} / {self.guides_failed}",
             f"- **Total Elapsed Time**: {self.total_elapsed_seconds:.2f} s",
-            f"- **Peak Process RSS**: {f'{self.peak_rss_mb:.2f} MB' if self.peak_rss_mb is not None else 'N/A'}",
-            f"- **Peak Python Heap (tracemalloc)**: {self.peak_python_tracemalloc_mb:.2f} MB",
+            f"- **Peak Process RSS**: {f'{self.peak_rss_mb:.2f} MB' if self.peak_rss_mb is not None else 'Unavailable (psutil RSS not measured)'}",
+            (
+                f"- **Peak Python Heap (tracemalloc)**: {self.peak_python_tracemalloc_mb:.2f} MB"
+                if self.peak_python_tracemalloc_mb is not None
+                else "- **Peak Python Heap (tracemalloc)**: Unavailable (tracing interrupted or not active)"
+            ),
+            *(
+                [f"- **Memory Telemetry Note**: {self.memory_telemetry_note}"]
+                if self.memory_telemetry_note
+                else []
+            ),
             "",
             "## Dataset Classification & Exclusions",
             "",
@@ -224,13 +239,44 @@ class BatchEvaluationResult:
                     f"- **Recovered / Missed**: {rep.recovered_count:,} / {rep.missed_count:,}",
                     f"- **Overall Recall**: {rep.overall_recall:.6f}",
                     f"- **Out-of-Profile Gapless Excluded**: {rep.out_of_profile_gapless_count:,}",
-                    f"- **Recall@K**: "
+                    f"- **Recall@K (micro)**: "
                     + ", ".join(f"R@{k}={v:.4f}" for k, v in sorted(rep.recall_at_k.items())),
+                    *(
+                        [
+                            f"- **Recall@K (macro, n={rep.macro_recall_guide_count} guides)**: "
+                            + ", ".join(
+                                f"R@{k}={v:.4f}" for k, v in sorted(rep.macro_recall_at_k.items())
+                            )
+                        ]
+                        if rep.macro_recall_at_k
+                        else []
+                    ),
                     (
-                        f"- **Spearman Correlation**: rho={rep.spearman_rho:.4f} "
+                        f"- **Spearman Correlation (exploratory pooled; clustered by guide)**: rho={rep.spearman_rho:.4f} "
                         f"(n={rep.spearman_sample_size}, p={rep.spearman_p_value:.4g})"
-                        if rep.spearman_rho is not None
-                        else f"- **Spearman Correlation**: N/A ({rep.spearman_note})"
+                        if rep.spearman_rho is not None and rep.spearman_p_value is not None
+                        else (
+                            f"- **Spearman Correlation (exploratory pooled; clustered by guide)**: rho={rep.spearman_rho:.4f} "
+                            f"(n={rep.spearman_sample_size}, p=N/A)"
+                            if rep.spearman_rho is not None
+                            else f"- **Spearman Correlation**: N/A ({rep.spearman_note})"
+                        )
+                    ),
+                    *(
+                        [
+                            f"- **Within-Guide Spearman (n>={rep.within_guide_spearman.min_matched_sites})**: "
+                            f"eligible={rep.within_guide_spearman.eligible_guide_count}, "
+                            f"median={rep.within_guide_spearman.median:.4f}, "
+                            f"mean={rep.within_guide_spearman.mean:.4f}, "
+                            f"std={rep.within_guide_spearman.std:.4f}, "
+                            f"IQR={rep.within_guide_spearman.iqr:.4f}, "
+                            f"range=[{rep.within_guide_spearman.minimum:.4f}, {rep.within_guide_spearman.maximum:.4f}]"
+                            if rep.within_guide_spearman.eligible_guide_count > 0
+                            and rep.within_guide_spearman.median is not None
+                            else f"- **Within-Guide Spearman (n>={rep.within_guide_spearman.min_matched_sites})**: Unavailable (eligible=0)"
+                        ]
+                        if rep.within_guide_spearman is not None
+                        else []
                     ),
                 ]
             )
@@ -345,6 +391,7 @@ class BatchEvaluationResult:
             peak_rss_mb=self.peak_rss_mb,
             peak_python_tracemalloc_mb=self.peak_python_tracemalloc_mb,
             limitations=self.limitations,
+            memory_telemetry_note=self.memory_telemetry_note,
             report_json_path=json_file,
             report_csv_path=csv_file,
             report_md_path=md_file,
@@ -433,6 +480,8 @@ def run_batch_changeseq_evaluation(
     tracemalloc_started_here = not tracemalloc.is_tracing()
     if tracemalloc_started_here:
         tracemalloc.start()
+    tracemalloc_interrupted = False
+    per_guide_traced_peaks: List[float] = []
 
     start_wall = time.perf_counter()
     peak_rss = _sample_rss_mb()
@@ -548,6 +597,7 @@ def run_batch_changeseq_evaluation(
         g_start = time.perf_counter()
 
         try:
+            was_tracing_before = tracemalloc.is_tracing()
             relaxed_cfg = PipelineConfig(
                 fasta_path=resolved_fasta,
                 guide_sequence=spacer_20,
@@ -562,7 +612,12 @@ def run_batch_changeseq_evaluation(
                 allow_ambiguity=True,
             )
             relaxed_res = pipeline.run(relaxed_cfg)
+            if was_tracing_before and not tracemalloc.is_tracing():
+                tracemalloc_interrupted = True
             scored_count = relaxed_res.statistics.total_scored_candidates
+            guide_peak_mb = getattr(relaxed_res.statistics, "peak_memory_mb", 0.0)
+            if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
+                per_guide_traced_peaks.append(float(guide_peak_mb))
 
             rel_norm = normalize_predictions(
                 guide_id=gid,
@@ -595,7 +650,13 @@ def run_batch_changeseq_evaluation(
                     top_k=strict_profile.top_k,
                     allow_ambiguity=True,
                 )
+                strict_was_tracing = tracemalloc.is_tracing()
                 strict_res = pipeline.run(strict_cfg)
+                if strict_was_tracing and not tracemalloc.is_tracing():
+                    tracemalloc_interrupted = True
+                strict_peak_mb = getattr(strict_res.statistics, "peak_memory_mb", 0.0)
+                if isinstance(strict_peak_mb, (int, float)) and strict_peak_mb > 0.0:
+                    per_guide_traced_peaks.append(float(strict_peak_mb))
                 str_norm = normalize_predictions(
                     guide_id=gid,
                     predictions=strict_res,
@@ -672,14 +733,39 @@ def run_batch_changeseq_evaluation(
     relaxed_report = compute_evaluation_metrics(relaxed_comparison)
 
     total_elapsed = time.perf_counter() - start_wall
-    _, peak_traced_bytes = tracemalloc.get_traced_memory()
-    if tracemalloc_started_here:
+    peak_traced_mb: Optional[float]
+    telemetry_notes: List[str] = []
+
+    if not tracemalloc_interrupted and tracemalloc.is_tracing():
+        _, peak_traced_bytes = tracemalloc.get_traced_memory()
+        outer_mb = peak_traced_bytes / (1024.0 * 1024.0)
+        candidates_mb = [outer_mb, *per_guide_traced_peaks]
+        positive_mb = [m for m in candidates_mb if m > 0.0]
+        peak_traced_mb = max(positive_mb) if positive_mb else (outer_mb if tracemalloc.is_tracing() else None)
+        telemetry_notes.append("tracemalloc session continuous across batch.")
+    else:
+        if per_guide_traced_peaks:
+            peak_traced_mb = max(per_guide_traced_peaks)
+            telemetry_notes.append(
+                "Outer tracemalloc stopped per guide by CPUPipeline.run(); reported max per-guide PipelineStatistics peak_memory_mb."
+            )
+        else:
+            peak_traced_mb = None
+            telemetry_notes.append(
+                "tracemalloc peak unavailable because tracing session was stopped/interrupted without per-guide peak telemetry."
+            )
+
+    if tracemalloc_started_here and tracemalloc.is_tracing():
         tracemalloc.stop()
-    peak_traced_mb = peak_traced_bytes / (1024.0 * 1024.0)
 
     rss_final = _sample_rss_mb()
     if rss_final is not None:
         peak_rss = rss_final if peak_rss is None else max(peak_rss, rss_final)
+    if peak_rss is None:
+        telemetry_notes.append("psutil process RSS unavailable.")
+    else:
+        telemetry_notes.append("psutil peak RSS recorded.")
+    memory_telemetry_note = " ".join(telemetry_notes)
 
     region_label: Optional[str] = None
     if dataset.reference_region is not None:
@@ -734,6 +820,7 @@ def run_batch_changeseq_evaluation(
         peak_rss_mb=peak_rss,
         peak_python_tracemalloc_mb=peak_traced_mb,
         limitations=tuple(limitations),
+        memory_telemetry_note=memory_telemetry_note,
     )
 
     if output_dir is not None:

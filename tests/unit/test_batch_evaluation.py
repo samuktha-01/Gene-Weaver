@@ -291,3 +291,64 @@ def test_batch_evaluation_checkpoint_and_resume(tmp_path: Path) -> None:
     assert resumed.strict_report.recovered_count == 4
     assert resumed.relaxed_report.recoverable_count == 5
     assert resumed.relaxed_report.recovered_count == 5
+
+
+def test_batch_evaluation_handles_tracemalloc_interruption_and_missing_memory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+    import geneweaver.evaluation.batch_runner as batch_mod
+
+    xlsx_path, fasta_path = _write_synthetic_changeseq_fixture(tmp_path)
+
+    # Ensure outer tracemalloc is stopped if active at test start
+    if tracemalloc.is_tracing():
+        tracemalloc.stop()
+
+    class _StoppingZeroPeakPipeline:
+        def __init__(self) -> None:
+            self._real = CPUPipeline()
+
+        def run(self, config: Any, progress_callback: Optional[Any] = None) -> Any:
+            res = self._real.run(config, progress_callback=progress_callback)
+            # Simulate interrupted/unavailable tracemalloc statistics (e.g. external stop + 0 peak)
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+            object.__setattr__(res.statistics, "peak_memory_mb", 0.0)
+            return res
+
+    monkeypatch.setattr(batch_mod, "_sample_rss_mb", lambda: None)
+
+    batch = run_batch_changeseq_evaluation(
+        xlsx_path=xlsx_path,
+        reference_fasta=fasta_path,
+        pipeline_factory=_StoppingZeroPeakPipeline,  # type: ignore[arg-type]
+    )
+
+    assert batch.peak_rss_mb is None
+    assert batch.peak_python_tracemalloc_mb is None  # Never reports fake 0.00 MB
+    md = batch.format_markdown_summary()
+    assert "0.00 MB" not in md
+    assert "Unavailable" in md
+    payload = batch.to_dict()
+    assert payload["metadata"]["peak_rss_mb"] is None
+    assert payload["metadata"]["peak_python_tracemalloc_mb"] is None
+
+
+def test_batch_evaluation_real_pipeline_captures_valid_peak_memory_despite_stop(tmp_path: Path) -> None:
+    import tracemalloc
+
+    xlsx_path, fasta_path = _write_synthetic_changeseq_fixture(tmp_path)
+    if tracemalloc.is_tracing():
+        tracemalloc.stop()
+
+    batch = run_batch_changeseq_evaluation(
+        xlsx_path=xlsx_path,
+        reference_fasta=fasta_path,
+    )
+    assert batch.peak_python_tracemalloc_mb is not None
+    assert batch.peak_python_tracemalloc_mb > 0.0
+    assert "CPUPipeline.run()" in batch.memory_telemetry_note
+    if tracemalloc.is_tracing():
+        tracemalloc.stop()

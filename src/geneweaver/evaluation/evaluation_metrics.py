@@ -40,6 +40,60 @@ class StratifiedRecoveryMetric:
 
 
 @dataclass(frozen=True)
+class PerGuideSpearmanMetric:
+    """Within-guide Spearman correlation result and eligibility status."""
+
+    guide_id: str
+    sample_size: int
+    rho: Optional[float]
+    p_value: Optional[float]
+    status: str
+    note: str
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "guide_id": self.guide_id,
+            "sample_size": self.sample_size,
+            "rho": round(self.rho, 6) if self.rho is not None else None,
+            "p_value": round(self.p_value, 6) if self.p_value is not None else None,
+            "status": self.status,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class WithinGuideSpearmanSummary:
+    """Distribution summary of per-guide Spearman correlations across eligible guides."""
+
+    min_matched_sites: int = 5
+    eligible_guide_count: int = 0
+    skipped_insufficient_count: int = 0
+    skipped_constant_count: int = 0
+    median: Optional[float] = None
+    mean: Optional[float] = None
+    std: Optional[float] = None
+    iqr: Optional[float] = None
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    per_guide: Tuple[PerGuideSpearmanMetric, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "min_matched_sites": self.min_matched_sites,
+            "eligible_guide_count": self.eligible_guide_count,
+            "skipped_insufficient_count": self.skipped_insufficient_count,
+            "skipped_constant_count": self.skipped_constant_count,
+            "median": round(self.median, 6) if self.median is not None else None,
+            "mean": round(self.mean, 6) if self.mean is not None else None,
+            "std": round(self.std, 6) if self.std is not None else None,
+            "iqr": round(self.iqr, 6) if self.iqr is not None else None,
+            "minimum": round(self.minimum, 6) if self.minimum is not None else None,
+            "maximum": round(self.maximum, 6) if self.maximum is not None else None,
+            "per_guide": [g.to_dict() for g in self.per_guide],
+        }
+
+
+@dataclass(frozen=True)
 class EvaluationReport:
     """Complete evaluation summary for a single EvaluationProfile run."""
 
@@ -64,6 +118,11 @@ class EvaluationReport:
         "Precision, F1, and false-positive rates are omitted because genomic loci absent "
         "from CHANGE-seq Table 3 are unconfirmed negatives rather than verified non-cleavage sites."
     )
+    macro_recall_at_k: Dict[int, float] = field(default_factory=dict)
+    macro_recall_guide_count: int = 0
+    per_guide_recall_at_k: Dict[str, Dict[int, float]] = field(default_factory=dict)
+    within_guide_spearman: Optional[WithinGuideSpearmanSummary] = None
+    spearman_is_exploratory: bool = True
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -82,12 +141,24 @@ class EvaluationReport:
             "by_pam_category": {k: v.to_dict() for k, v in self.by_pam_category.items()},
             "by_guide": {k: v.to_dict() for k, v in self.by_guide.items()},
             "recall_at_k": {str(k): round(v, 6) for k, v in self.recall_at_k.items()},
+            "macro_recall_at_k": {str(k): round(v, 6) for k, v in self.macro_recall_at_k.items()},
+            "macro_recall_guide_count": self.macro_recall_guide_count,
+            "per_guide_recall_at_k": {
+                gid: {str(k): round(v, 6) for k, v in k_map.items()}
+                for gid, k_map in self.per_guide_recall_at_k.items()
+            },
             "spearman_rho": round(self.spearman_rho, 6) if self.spearman_rho is not None else None,
             "spearman_p_value": (
                 round(self.spearman_p_value, 6) if self.spearman_p_value is not None else None
             ),
             "spearman_sample_size": self.spearman_sample_size,
             "spearman_note": self.spearman_note,
+            "spearman_is_exploratory": self.spearman_is_exploratory,
+            "within_guide_spearman": (
+                self.within_guide_spearman.to_dict()
+                if self.within_guide_spearman is not None
+                else None
+            ),
             "negative_site_caveat": self.negative_site_caveat,
         }
 
@@ -107,14 +178,36 @@ class EvaluationReport:
             lines.append(f"Sequence discrepancies        : {self.sequence_discrepancy_count}")
         if self.recall_at_k:
             ratk = ", ".join(f"R@{k}={v:.4f}" for k, v in sorted(self.recall_at_k.items()))
-            lines.append(f"Ranking Recall@K              : {ratk}")
+            lines.append(f"Ranking Recall@K (micro)      : {ratk}")
+        if self.macro_recall_at_k:
+            mratk = ", ".join(f"R@{k}={v:.4f}" for k, v in sorted(self.macro_recall_at_k.items()))
+            lines.append(
+                f"Ranking Recall@K (macro, n={self.macro_recall_guide_count}): {mratk}"
+            )
         if self.spearman_rho is not None:
+            p_str = f"{self.spearman_p_value:.4g}" if self.spearman_p_value is not None else "N/A"
+            exp_tag = "exploratory pooled; guide-clustered" if self.spearman_is_exploratory else "pooled"
             lines.append(
                 f"Spearman (score vs reads)     : rho={self.spearman_rho:.4f} "
-                f"(n={self.spearman_sample_size}, p={self.spearman_p_value:.4g})"
+                f"(n={self.spearman_sample_size}, p={p_str}, {exp_tag})"
             )
         else:
             lines.append(f"Spearman (score vs reads)     : N/A ({self.spearman_note})")
+        if self.within_guide_spearman is not None:
+            wg = self.within_guide_spearman
+            if wg.eligible_guide_count > 0 and wg.median is not None:
+                lines.append(
+                    f"Within-guide Spearman (n>={wg.min_matched_sites}) : "
+                    f"guides={wg.eligible_guide_count}, median={wg.median:.4f}, "
+                    f"mean={wg.mean:.4f}, IQR={wg.iqr:.4f}, "
+                    f"range=[{wg.minimum:.4f}, {wg.maximum:.4f}]"
+                )
+            else:
+                lines.append(
+                    f"Within-guide Spearman (n>={wg.min_matched_sites}) : "
+                    f"N/A (eligible=0, insufficient={wg.skipped_insufficient_count}, "
+                    f"constant={wg.skipped_constant_count})"
+                )
         lines.append(f"Note: {self.negative_site_caveat}")
         return "\n".join(lines)
 
@@ -187,12 +280,134 @@ def _build_stratified_metric(
     )
 
 
+def _compute_within_guide_spearman(
+    comparison: ComparisonResult,
+    min_matched_sites: int = 5,
+) -> WithinGuideSpearmanSummary:
+    """Computes per-guide Spearman correlations and cohort summary statistics."""
+    pairs_by_guide: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    for pair in comparison.matched_pairs:
+        pairs_by_guide[pair.experimental.guide_id].append(
+            (float(pair.prediction.score), float(pair.experimental.changeseq_reads))
+        )
+
+    per_guide_metrics: List[PerGuideSpearmanMetric] = []
+    valid_rhos: List[float] = []
+    skipped_insufficient = 0
+    skipped_constant = 0
+
+    for gid in sorted(pairs_by_guide.keys()):
+        pts = pairs_by_guide[gid]
+        n = len(pts)
+        g_scores = [p[0] for p in pts]
+        g_reads = [p[1] for p in pts]
+
+        if n < min_matched_sites:
+            skipped_insufficient += 1
+            per_guide_metrics.append(
+                PerGuideSpearmanMetric(
+                    guide_id=gid,
+                    sample_size=n,
+                    rho=None,
+                    p_value=None,
+                    status="insufficient_samples",
+                    note=f"Insufficient matched samples (n={n} < {min_matched_sites})",
+                )
+            )
+            continue
+
+        const_scores = len(set(g_scores)) < 2
+        const_reads = len(set(g_reads)) < 2
+        if const_scores or const_reads:
+            skipped_constant += 1
+            if const_scores and const_reads:
+                status = "constant_scores_and_reads"
+                note = "Constant predicted scores and constant CHANGE-seq reads"
+            elif const_scores:
+                status = "constant_scores"
+                note = "Constant predicted scores prevent correlation calculation"
+            else:
+                status = "constant_reads"
+                note = "Constant CHANGE-seq read counts prevent correlation calculation"
+            per_guide_metrics.append(
+                PerGuideSpearmanMetric(
+                    guide_id=gid,
+                    sample_size=n,
+                    rho=None,
+                    p_value=None,
+                    status=status,
+                    note=note,
+                )
+            )
+            continue
+
+        rho, pval, _, note = compute_spearman_correlation(
+            scores=g_scores,
+            reads=g_reads,
+            min_samples=min_matched_sites,
+        )
+        if rho is None:
+            skipped_constant += 1
+            per_guide_metrics.append(
+                PerGuideSpearmanMetric(
+                    guide_id=gid,
+                    sample_size=n,
+                    rho=None,
+                    p_value=None,
+                    status="undefined",
+                    note=note,
+                )
+            )
+            continue
+
+        valid_rhos.append(rho)
+        per_guide_metrics.append(
+            PerGuideSpearmanMetric(
+                guide_id=gid,
+                sample_size=n,
+                rho=rho,
+                p_value=pval,
+                status="computed",
+                note=note,
+            )
+        )
+
+    eligible_n = len(valid_rhos)
+    if eligible_n == 0:
+        return WithinGuideSpearmanSummary(
+            min_matched_sites=min_matched_sites,
+            eligible_guide_count=0,
+            skipped_insufficient_count=skipped_insufficient,
+            skipped_constant_count=skipped_constant,
+            per_guide=tuple(per_guide_metrics),
+        )
+
+    arr = np.asarray(valid_rhos, dtype=np.float64)
+    q25, q75 = np.percentile(arr, [25.0, 75.0])
+    std_val = float(np.std(arr, ddof=1)) if eligible_n >= 2 else 0.0
+
+    return WithinGuideSpearmanSummary(
+        min_matched_sites=min_matched_sites,
+        eligible_guide_count=eligible_n,
+        skipped_insufficient_count=skipped_insufficient,
+        skipped_constant_count=skipped_constant,
+        median=float(np.median(arr)),
+        mean=float(np.mean(arr)),
+        std=std_val,
+        iqr=float(q75 - q25),
+        minimum=float(np.min(arr)),
+        maximum=float(np.max(arr)),
+        per_guide=tuple(per_guide_metrics),
+    )
+
+
 def compute_evaluation_metrics(
     comparison: ComparisonResult,
     k_values: Tuple[int, ...] = (1, 5, 10, 20, 50, 100),
     min_spearman_samples: int = 3,
+    min_within_guide_spearman_samples: int = 5,
 ) -> EvaluationReport:
-    """Computes overall recall, stratified recall, Recall@K, and Spearman correlation."""
+    """Computes overall recall, stratified recall, micro/macro Recall@K, and Spearman correlation."""
     matched_keys = {
         pair.experimental.site_key.coordinate_key for pair in comparison.matched_pairs
     }
@@ -231,12 +446,11 @@ def compute_evaluation_metrics(
         for gid in sorted(guide_totals.keys())
     }
 
-    # Recall@K across recoverable records: fraction whose matched prediction has per-guide rank <= K
+    # Recall@K across recoverable records: micro-averaged across sites AND macro-averaged across eligible guides
+    valid_ks = sorted(k for k in k_values if k > 0)
     recoverable_n = comparison.recoverable_count
     recall_at_k: Dict[int, float] = {}
-    for k in sorted(k_values):
-        if k <= 0:
-            continue
+    for k in valid_ks:
         if recoverable_n == 0:
             recall_at_k[k] = 0.0
         else:
@@ -245,12 +459,45 @@ def compute_evaluation_metrics(
             )
             recall_at_k[k] = hits_in_k / recoverable_n
 
+    # Eligible guides are strictly those with >= 1 recoverable experimental site (zero-site guides omitted)
+    eligible_guides = sorted(gid for gid, cnt in guide_totals.items() if cnt > 0)
+    per_guide_recall_at_k: Dict[str, Dict[int, float]] = {}
+    for gid in eligible_guides:
+        g_denom = guide_totals[gid]
+        g_pairs = [
+            pair for pair in comparison.matched_pairs if pair.experimental.guide_id == gid
+        ]
+        per_guide_recall_at_k[gid] = {
+            k: sum(1 for p in g_pairs if p.prediction.rank <= k) / g_denom
+            for k in valid_ks
+        }
+
+    macro_guide_count = len(eligible_guides)
+    macro_recall_at_k: Dict[int, float] = {}
+    for k in valid_ks:
+        if macro_guide_count == 0:
+            macro_recall_at_k[k] = 0.0
+        else:
+            macro_recall_at_k[k] = (
+                sum(per_guide_recall_at_k[gid][k] for gid in eligible_guides)
+                / macro_guide_count
+            )
+
     scores = [pair.prediction.score for pair in comparison.matched_pairs]
     reads = [float(pair.experimental.changeseq_reads) for pair in comparison.matched_pairs]
-    rho, pval, sample_n, note = compute_spearman_correlation(
+    rho, pval, sample_n, raw_note = compute_spearman_correlation(
         scores=scores,
         reads=reads,
         min_samples=min_spearman_samples,
+    )
+    exploratory_suffix = (
+        "Exploratory pooled metric across guides (observations are clustered by guide, not independent)."
+    )
+    pooled_note = f"{raw_note}; {exploratory_suffix}" if rho is not None else f"{raw_note}; {exploratory_suffix}"
+
+    within_guide_spearman = _compute_within_guide_spearman(
+        comparison=comparison,
+        min_matched_sites=min_within_guide_spearman_samples,
     )
 
     overall_recall = comparison.recovered_count / recoverable_n if recoverable_n > 0 else 0.0
@@ -270,8 +517,13 @@ def compute_evaluation_metrics(
         by_pam_category=by_pam,
         by_guide=by_guide,
         recall_at_k=recall_at_k,
+        macro_recall_at_k=macro_recall_at_k,
+        macro_recall_guide_count=macro_guide_count,
+        per_guide_recall_at_k=per_guide_recall_at_k,
         spearman_rho=rho,
         spearman_p_value=pval,
         spearman_sample_size=sample_n,
-        spearman_note=note,
+        spearman_note=pooled_note,
+        spearman_is_exploratory=True,
+        within_guide_spearman=within_guide_spearman,
     )
