@@ -1,5 +1,10 @@
 """Experimental CHANGE-seq validation and prediction evaluation package for GeneWeaver."""
 
+from geneweaver.evaluation.batch_runner import (
+    BatchEvaluationResult,
+    GuideExecutionRecord,
+    run_batch_changeseq_evaluation,
+)
 from geneweaver.evaluation.changeseq_loader import (
     DEFAULT_TABLE3_SHEET,
     REFSEQ_TO_UCSC,
@@ -49,7 +54,9 @@ from geneweaver.evaluation.prediction_comparator import (
 )
 
 __all__ = [
+    "BatchEvaluationResult",
     "DEFAULT_TABLE3_SHEET",
+    "GuideExecutionRecord",
     "REFSEQ_TO_UCSC",
     "UCSC_TO_REFSEQ",
     "STRICT_PROFILE",
@@ -84,6 +91,7 @@ __all__ = [
     "normalize_records",
     "read_changeseq_table3_raw",
     "reference_region_from_fasta",
+    "run_batch_changeseq_evaluation",
     "run_pipeline_evaluation",
     "validate_changeseq_dataset",
 ]
