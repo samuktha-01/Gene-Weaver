@@ -771,6 +771,19 @@ def run_batch_changeseq_evaluation(
     if dataset.reference_region is not None:
         rr = dataset.reference_region
         region_label = f"{rr.ucsc_chromosome}:{rr.start_1based}-{rr.end_1based} ({rr.refseq_accession})"
+    elif dataset.reference_regions:
+        chroms = list(dataset.reference_regions.keys())
+        if len(chroms) == 1:
+            regs = dataset.reference_regions[chroms[0]]
+            if len(regs) == 1:
+                rr = regs[0]
+                region_label = f"{rr.ucsc_chromosome}:{rr.start_1based}-{rr.end_1based} ({rr.refseq_accession})"
+            else:
+                region_label = f"{chroms[0]} ({len(regs)} segments)"
+        else:
+            preview = ", ".join(chroms[:6])
+            extra = f", ... (+{len(chroms) - 6} more)" if len(chroms) > 6 else ""
+            region_label = f"multi-chromosome ({len(chroms)} chromosomes: {preview}{extra})"
 
     bulge_dna = validation_report.classification_counts.get(RecordClassification.DNA_BULGE, 0)
     bulge_rna = validation_report.classification_counts.get(RecordClassification.RNA_BULGE, 0)
@@ -778,13 +791,27 @@ def run_batch_changeseq_evaluation(
     corrupted = validation_report.classification_counts.get(RecordClassification.CORRUPTED_NAME_ERROR, 0)
     out_of_region = validation_report.classification_counts.get(RecordClassification.OUT_OF_REGION, 0)
     partial_overlap = validation_report.classification_counts.get(RecordClassification.PARTIAL_BOUNDARY_OVERLAP, 0)
+    unsupported_contig_rows = validation_report.classification_counts.get(RecordClassification.UNSUPPORTED_CONTIG, 0)
 
-    limitations: List[str] = [
-        (
-            f"Regional genome coverage only: local FASTA covers {region_label or 'subset region'}, "
+    if dataset.reference_region is None and out_of_region == 0 and partial_overlap == 0 and dataset.reference_regions:
+        coverage_limitation = (
+            f"Reference coverage: local FASTA covers {region_label} across "
+            f"{len(dataset.reference_regions)} supported chromosome(s)."
+        )
+    else:
+        prefix = (
+            "Regional genome coverage only"
+            if dataset.reference_region is not None
+            else "Scoped genome coverage"
+        )
+        coverage_limitation = (
+            f"{prefix}: local FASTA covers {region_label or 'subset region'}, "
             f"so {out_of_region:,} out-of-region and {partial_overlap:,} partial-overlap Table 3 records "
             "cannot be evaluated here (not whole-genome validation)."
-        ),
+        )
+
+    limitations: List[str] = [
+        coverage_limitation,
         (
             f"Gapless alignment constraint: CPUAligner performs fixed 23-bp gapless searches; "
             f"{bulge_dna} DNA bulge, {bulge_rna} RNA bulge, {combined_indel} combined indel, and "
@@ -797,6 +824,11 @@ def run_batch_changeseq_evaluation(
             "this runner."
         ),
     ]
+    if dataset.unsupported_reference_contigs or unsupported_contig_rows > 0:
+        limitations.append(
+            f"Unsupported contigs: retained {len(dataset.unsupported_reference_contigs)} unmapped FASTA contig(s) "
+            f"outside canonical primary chromosomes and {unsupported_contig_rows} experimental record(s) on unsupported contigs."
+        )
     if failed > 0:
         limitations.append(
             f"{failed} eligible guide(s) failed during execution and remain included in the denominator "

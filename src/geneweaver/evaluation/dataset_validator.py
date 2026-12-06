@@ -46,6 +46,7 @@ class DatasetValidationReport:
     parity_checked: int = 0
     parity_matched: int = 0
     parity_mismatches: Tuple[ParityMismatch, ...] = field(default_factory=tuple)
+    unsupported_reference_contigs: Tuple[str, ...] = field(default_factory=tuple)
     warnings: Tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -68,6 +69,7 @@ class DatasetValidationReport:
             "parity_checked": self.parity_checked,
             "parity_matched": self.parity_matched,
             "parity_mismatch_count": len(self.parity_mismatches),
+            "unsupported_reference_contigs": list(self.unsupported_reference_contigs),
             "warnings": list(self.warnings),
         }
 
@@ -236,6 +238,18 @@ def validate_changeseq_dataset(
         warnings.append(
             f"Detected {len(parity_mismatches)} sequence parity mismatches against reference FASTA."
         )
+    if dataset.unsupported_reference_contigs:
+        preview = ", ".join(dataset.unsupported_reference_contigs[:10])
+        suffix = "..." if len(dataset.unsupported_reference_contigs) > 10 else ""
+        warnings.append(
+            f"Retained {len(dataset.unsupported_reference_contigs)} unsupported FASTA contig(s) "
+            f"outside canonical GRCh38 primary chromosomes: {preview}{suffix}."
+        )
+    unsupported_rows = dataset.classification_counts.get(RecordClassification.UNSUPPORTED_CONTIG, 0)
+    if unsupported_rows:
+        warnings.append(
+            f"Detected {unsupported_rows} experimental record(s) on unsupported contigs."
+        )
 
     return DatasetValidationReport(
         total_records=dataset.total_records,
@@ -250,5 +264,6 @@ def validate_changeseq_dataset(
         parity_checked=parity_checked,
         parity_matched=parity_matched,
         parity_mismatches=parity_mismatches,
+        unsupported_reference_contigs=dataset.unsupported_reference_contigs,
         warnings=tuple(warnings),
     )

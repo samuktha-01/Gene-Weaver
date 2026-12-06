@@ -11,6 +11,7 @@ from geneweaver.alignment.models import Strand
 from geneweaver.evaluation.dataset_models import (
     ChangeSeqDataset,
     ExperimentalSiteKey,
+    FastaReferenceScope,
     NormalizedChangeSeqRecord,
     PAMCategory,
     RawChangeSeqRecord,
@@ -123,18 +124,113 @@ def convert_bed_to_1based(chrom_start_0based: int, chrom_end_exclusive: int) -> 
     return chrom_start_0based + 1, chrom_end_exclusive
 
 
+def _resolve_fasta_ucsc_chromosome(
+    identifier: str,
+    accession: str,
+    refseq_to_ucsc: Mapping[str, str],
+    ucsc_to_refseq: Mapping[str, str],
+) -> Optional[str]:
+    """Resolves a FASTA record header to a supported primary UCSC chromosome or None."""
+    mapped = refseq_to_ucsc.get(accession)
+    if mapped is not None:
+        return mapped
+    supported_ucsc = set(ucsc_to_refseq.keys()) | set(refseq_to_ucsc.values())
+    candidate = identifier.split(":")[0]
+    if candidate in supported_ucsc:
+        return candidate
+    return None
+
+
+def inspect_fasta_reference_scope(
+    fasta_path: Union[Path, str],
+    refseq_to_ucsc: Optional[Mapping[str, str]] = None,
+    ucsc_to_refseq: Optional[Mapping[str, str]] = None,
+) -> FastaReferenceScope:
+    """Streams all FASTA records without buffering sequences to inspect reference scope.
+
+    Preserves `single_region` only when the FASTA contains a single supported sliced
+    record with explicit `:start-end` coordinates. Whole-chromosome and multi-chromosome
+    FASTAs yield `single_region=None` and populate `regions_by_chrom` per chromosome,
+    while retaining unmapped contig identifiers in `unsupported_contigs`.
+    """
+    r2u = refseq_to_ucsc or REFSEQ_TO_UCSC
+    u2r = ucsc_to_refseq or UCSC_TO_REFSEQ
+    reader = FastaReader(fasta_path, allow_ambiguity=True)
+    records_count = 0
+    has_only_sliced = True
+    regions_map: Dict[str, List[ReferenceRegion]] = {}
+    unsupported: List[str] = []
+
+    for meta, segments in reader.stream_record_streams(segment_size=65_536):
+        records_count += 1
+        for _seg in segments:
+            pass
+        ucsc = _resolve_fasta_ucsc_chromosome(
+            identifier=meta.identifier,
+            accession=meta.accession,
+            refseq_to_ucsc=r2u,
+            ucsc_to_refseq=u2r,
+        )
+        if ucsc is None:
+            has_only_sliced = False
+            unsupported.append(meta.identifier)
+            continue
+
+        coords = meta.coordinates
+        if coords is None:
+            has_only_sliced = False
+            if meta.length <= 0:
+                raise ValueError(
+                    f"FASTA record '{meta.identifier}' has no coordinates and zero sequence length"
+                )
+            start_1based, end_1based = 1, meta.length
+        else:
+            start_1based, end_1based = coords
+
+        refseq_acc = meta.accession if meta.accession in r2u else u2r.get(ucsc, meta.accession)
+        region = ReferenceRegion(
+            ucsc_chromosome=ucsc,
+            refseq_accession=refseq_acc,
+            start_1based=start_1based,
+            end_1based=end_1based,
+        )
+        regions_map.setdefault(ucsc, []).append(region)
+
+    if records_count == 0:
+        raise ValueError(f"No FASTA records found in {fasta_path}")
+
+    frozen_regions = {chrom: tuple(regs) for chrom, regs in regions_map.items()}
+    single_region: Optional[ReferenceRegion] = None
+    if (
+        records_count == 1
+        and has_only_sliced
+        and not unsupported
+        and len(frozen_regions) == 1
+    ):
+        only_regions = next(iter(frozen_regions.values()))
+        if len(only_regions) == 1:
+            single_region = only_regions[0]
+
+    return FastaReferenceScope(
+        records_count=records_count,
+        regions_by_chrom=frozen_regions,
+        unsupported_contigs=tuple(unsupported),
+        single_region=single_region,
+    )
+
+
 def reference_region_from_fasta(
     fasta_path: Union[Path, str],
     refseq_to_ucsc: Optional[Mapping[str, str]] = None,
-) -> ReferenceRegion:
-    """Reads FASTA header metadata incrementally to build a ReferenceRegion without loading sequences."""
-    reader = FastaReader(fasta_path, allow_ambiguity=True)
-    for meta, _segments in reader.stream_record_streams(segment_size=65_536):
-        return ReferenceRegion.from_fasta_metadata(
-            meta,
-            refseq_to_ucsc=refseq_to_ucsc or REFSEQ_TO_UCSC,
-        )
-    raise ValueError(f"No FASTA records found in {fasta_path}")
+    ucsc_to_refseq: Optional[Mapping[str, str]] = None,
+) -> Optional[ReferenceRegion]:
+    """Returns a single sliced ReferenceRegion, or None for whole/multi-chromosome FASTAs."""
+    scope = inspect_fasta_reference_scope(
+        fasta_path,
+        refseq_to_ucsc=refseq_to_ucsc,
+        ucsc_to_refseq=ucsc_to_refseq,
+    )
+    return scope.single_region
 
 
 def _to_optional_int(value: object) -> Optional[int]:
@@ -236,6 +332,7 @@ def normalize_record(
     reference_region: Optional[ReferenceRegion] = None,
     analyzer: MismatchAnalyzer = _SHARED_MISMATCH_ANALYZER,
     ucsc_to_refseq: Mapping[str, str] = UCSC_TO_REFSEQ,
+    reference_regions: Optional[Mapping[str, Sequence[ReferenceRegion]]] = None,
 ) -> NormalizedChangeSeqRecord:
     """Normalizes and classifies a raw Table 3 record without altering the raw source data."""
     chrom_ucsc = (raw.chrom or "").strip()
@@ -258,10 +355,13 @@ def normalize_record(
     else:
         start_1, end_1 = (raw.chrom_start or 0) + 1, (raw.chrom_end or 0)
 
-    # Regional check takes precedence when evaluating a clipped slice such as chr1_region
+    # Explicit contig check and regional scoping prior to structural classification
     classification: Optional[RecordClassification] = None
     note = ""
-    if reference_region is not None:
+    if chrom_ucsc and chrom_refseq is None:
+        classification = RecordClassification.UNSUPPORTED_CONTIG
+        note = f"Unsupported chromosome or contig '{chrom_ucsc}'"
+    elif reference_region is not None:
         if (
             raw.chrom_start is None
             or raw.chrom_end is None
@@ -280,6 +380,32 @@ def normalize_record(
                 f"Partially overlaps {reference_region.ucsc_chromosome}:"
                 f"{reference_region.start_1based}-{reference_region.end_1based}"
             )
+    elif reference_regions is not None:
+        chrom_regions = reference_regions.get(chrom_ucsc, ())
+        if raw.chrom_start is None or raw.chrom_end is None or not chrom_regions:
+            classification = RecordClassification.OUT_OF_REGION
+            note = "Outside target reference chromosome/region bounds"
+        elif any(
+            start_1 >= reg.start_1based and end_1 <= reg.end_1based
+            for reg in chrom_regions
+        ):
+            classification = None
+        else:
+            overlapping = [
+                reg
+                for reg in chrom_regions
+                if not (end_1 < reg.start_1based or start_1 > reg.end_1based)
+            ]
+            if overlapping:
+                reg = overlapping[0]
+                classification = RecordClassification.PARTIAL_BOUNDARY_OVERLAP
+                note = (
+                    f"Partially overlaps {reg.ucsc_chromosome}:"
+                    f"{reg.start_1based}-{reg.end_1based}"
+                )
+            else:
+                classification = RecordClassification.OUT_OF_REGION
+                note = "Outside target reference region bounds"
 
     if classification is None:
         classification, note = _classify_structural(raw, ot_norm, raw_target)
@@ -346,6 +472,8 @@ def normalize_records(
     reference_region: Optional[ReferenceRegion] = None,
     analyzer: MismatchAnalyzer = _SHARED_MISMATCH_ANALYZER,
     ucsc_to_refseq: Mapping[str, str] = UCSC_TO_REFSEQ,
+    reference_regions: Optional[Mapping[str, Sequence[ReferenceRegion]]] = None,
+    unsupported_reference_contigs: Sequence[str] = (),
 ) -> ChangeSeqDataset:
     """Normalizes and classifies an iterable of `RawChangeSeqRecord` items into a `ChangeSeqDataset`."""
     raw_list: List[RawChangeSeqRecord] = []
@@ -359,9 +487,18 @@ def normalize_records(
             reference_region=reference_region,
             analyzer=analyzer,
             ucsc_to_refseq=ucsc_to_refseq,
+            reference_regions=reference_regions,
         )
         norm_list.append(norm)
         counts[norm.classification] += 1
+
+    resolved_regions: Dict[str, Tuple[ReferenceRegion, ...]] = {}
+    if reference_regions is not None:
+        resolved_regions = {
+            chrom: tuple(regs) for chrom, regs in reference_regions.items()
+        }
+    elif reference_region is not None:
+        resolved_regions = {reference_region.ucsc_chromosome: (reference_region,)}
 
     return ChangeSeqDataset(
         source_path=source_path,
@@ -369,6 +506,8 @@ def normalize_records(
         normalized_records=tuple(norm_list),
         classification_counts=dict(counts),
         reference_region=reference_region,
+        reference_regions=resolved_regions,
+        unsupported_reference_contigs=tuple(unsupported_reference_contigs),
     )
 
 
@@ -453,13 +592,19 @@ def load_changeseq_table3(
     reference_fasta: Optional[Union[Path, str]] = None,
     ucsc_to_refseq: Mapping[str, str] = UCSC_TO_REFSEQ,
     refseq_to_ucsc: Mapping[str, str] = REFSEQ_TO_UCSC,
+    reference_regions: Optional[Mapping[str, Sequence[ReferenceRegion]]] = None,
 ) -> ChangeSeqDataset:
     """Loads, normalizes, and classifies CHANGE-seq Supplementary Table 3."""
-    if reference_region is None and reference_fasta is not None:
-        reference_region = reference_region_from_fasta(
+    unsupported_contigs: Tuple[str, ...] = ()
+    if reference_region is None and reference_regions is None and reference_fasta is not None:
+        scope = inspect_fasta_reference_scope(
             reference_fasta,
             refseq_to_ucsc=refseq_to_ucsc,
+            ucsc_to_refseq=ucsc_to_refseq,
         )
+        reference_region = scope.single_region
+        reference_regions = scope.regions_by_chrom
+        unsupported_contigs = scope.unsupported_contigs
     resolved = Path(xlsx_path).resolve()
     raw_records = read_changeseq_table3_raw(resolved, sheet_name=sheet_name)
     return normalize_records(
@@ -467,4 +612,6 @@ def load_changeseq_table3(
         source_path=resolved,
         reference_region=reference_region,
         ucsc_to_refseq=ucsc_to_refseq,
+        reference_regions=reference_regions,
+        unsupported_reference_contigs=unsupported_contigs,
     )

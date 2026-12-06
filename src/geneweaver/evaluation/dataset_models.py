@@ -44,6 +44,7 @@ class RecordClassification(str, Enum):
     CORRUPTED_NAME_ERROR = "corrupted_name_error"
     OUT_OF_REGION = "out_of_region"
     PARTIAL_BOUNDARY_OVERLAP = "partial_boundary_overlap"
+    UNSUPPORTED_CONTIG = "unsupported_contig"
 
 
 class PAMCategory(str, Enum):
@@ -95,13 +96,20 @@ class ReferenceRegion:
         cls,
         record: Union[FastaRecord, FastaRecordMetadata],
         refseq_to_ucsc: Mapping[str, str],
+        allow_whole_chromosome: bool = False,
     ) -> "ReferenceRegion":
         """Constructs a ReferenceRegion from FASTA record accession and coordinates."""
         coords = record.coordinates
         if coords is None:
-            raise ValueError(
-                f"FASTA record '{record.identifier}' does not encode genomic coordinates"
-            )
+            if not allow_whole_chromosome:
+                raise ValueError(
+                    f"FASTA record '{record.identifier}' does not encode genomic coordinates"
+                )
+            if record.length <= 0:
+                raise ValueError(
+                    f"FASTA record '{record.identifier}' has no coordinates and zero sequence length"
+                )
+            coords = (1, record.length)
         accession = record.accession
         ucsc = refseq_to_ucsc.get(accession)
         if ucsc is None:
@@ -117,6 +125,31 @@ class ReferenceRegion:
             start_1based=coords[0],
             end_1based=coords[1],
         )
+
+
+@dataclass(frozen=True)
+class FastaReferenceScope:
+    """Reference scope aggregated across all records of a FASTA file.
+
+    Preserves `single_region` only for a single sliced FASTA record carrying explicit
+    `:start-end` coordinates, while mapping whole-chromosome and multi-chromosome records
+    per UCSC chromosome in `regions_by_chrom` and retaining unmapped contigs explicitly.
+    """
+
+    records_count: int
+    regions_by_chrom: Mapping[str, Tuple[ReferenceRegion, ...]] = field(default_factory=dict)
+    unsupported_contigs: Tuple[str, ...] = field(default_factory=tuple)
+    single_region: Optional[ReferenceRegion] = None
+
+    @property
+    def is_single_sliced_region(self) -> bool:
+        """True only when the FASTA contains one sliced record with explicit coordinates."""
+        return self.single_region is not None
+
+    @property
+    def supported_chromosomes(self) -> Tuple[str, ...]:
+        """Supported UCSC chromosomes represented in the FASTA."""
+        return tuple(self.regions_by_chrom.keys())
 
 
 @dataclass(frozen=True)
@@ -261,6 +294,8 @@ class ChangeSeqDataset:
     normalized_records: Tuple[NormalizedChangeSeqRecord, ...]
     classification_counts: Dict[RecordClassification, int] = field(default_factory=dict)
     reference_region: Optional[ReferenceRegion] = None
+    reference_regions: Mapping[str, Tuple[ReferenceRegion, ...]] = field(default_factory=dict)
+    unsupported_reference_contigs: Tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def total_records(self) -> int:

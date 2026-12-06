@@ -385,3 +385,76 @@ class TestPredictionComparator:
         # 4. Full-chromosome identifier without embedded coordinates retains zero offset
         p_full = normalize_predictions("g1", [full_chr_hit])[0]
         assert (p_full.full_window_start_1based, p_full.full_window_end_1based) == (11, 33)
+
+    def test_multichromosome_pipeline_evaluation_without_global_region(self, tmp_path: Path):
+        from geneweaver.alignment.reverse_complement import reverse_complement
+        from geneweaver.evaluation.changeseq_loader import inspect_fasta_reference_scope
+
+        spacer = "GTCACCAATCCTGTCCCTAG"
+        target = spacer + "NGG"
+        s_chr1 = spacer + "TGG"
+        s_chr2_rev = spacer + "AGG"
+        s_chrm = "A" + spacer[1:] + "CGG"  # 1 non-seed mismatch -> STRICT + RELAXED
+        s_chr3 = spacer + "GGG"
+
+        seq_chr1 = ["T"] * 120
+        seq_chr1[20:43] = list(s_chr1)  # 1-based 21..43 (+)
+
+        seq_chr2 = ["T"] * 120
+        seq_chr2[50:73] = list(reverse_complement(s_chr2_rev))  # 1-based 51..73 (-)
+
+        seq_chrm = ["T"] * 120
+        seq_chrm[30:53] = list(s_chrm)  # 1-based 31..53 (+)
+
+        seq_chr3_slice = ["T"] * 200
+        # chr3:501-700 -> local index 20 == 1-based 521..543 (+)
+        seq_chr3_slice[20:43] = list(s_chr3)
+
+        fasta_path = tmp_path / "multi_eval.fa"
+        fasta_path.write_text(
+            ">NC_000001.11 whole chr1\n"
+            + "".join(seq_chr1)
+            + "\n>chr2 whole chr2\n"
+            + "".join(seq_chr2)
+            + "\n>chrM whole mito\n"
+            + "".join(seq_chrm)
+            + "\n>chr3:501-700 sliced chr3\n"
+            + "".join(seq_chr3_slice)
+            + "\n>NW_003315950.1 alt contig\n"
+            + ("A" * 60)
+            + "\n",
+            encoding="utf-8",
+        )
+
+        scope = inspect_fasta_reference_scope(fasta_path)
+        assert scope.single_region is None
+        assert scope.records_count == 5
+        assert scope.supported_chromosomes == ("chr1", "chr2", "chrM", "chr3")
+        assert scope.unsupported_contigs == ("NW_003315950.1",)
+
+        rows = [
+            RawChangeSeqRecord(2, "chr1", 20, 43, "g1", 500, "+", s_chr1, "chr1:21-43:+", 0, target),
+            RawChangeSeqRecord(3, "chr2", 50, 73, "g1", 300, "-", s_chr2_rev, "chr2:51-73:-", 0, target),
+            RawChangeSeqRecord(4, "chrM", 30, 53, "g1", 200, "+", s_chrm, "chrM:31-53:+", 1, target),
+            RawChangeSeqRecord(5, "chr3", 520, 543, "g1", 100, "+", s_chr3, "chr3:521-543:+", 0, target),
+            RawChangeSeqRecord(6, "chr3", 490, 513, "g1", 50, "+", s_chr3, "chr3:491-513:+", 0, target),
+            RawChangeSeqRecord(7, "chr4", 20, 43, "g1", 40, "+", s_chr1, "chr4:21-43:+", 0, target),
+            RawChangeSeqRecord(8, "chrUn_GL000220v1", 20, 43, "g1", 20, "+", s_chr1, "chrUn_GL000220v1:21-43:+", 0, target),
+        ]
+        ds = normalize_records(
+            rows,
+            reference_region=scope.single_region,
+            reference_regions=scope.regions_by_chrom,
+            unsupported_reference_contigs=scope.unsupported_contigs,
+        )
+        assert ds.classification_counts[RecordClassification.VALID_GAPLESS] == 4
+        assert ds.classification_counts[RecordClassification.PARTIAL_BOUNDARY_OVERLAP] == 1
+        assert ds.classification_counts[RecordClassification.OUT_OF_REGION] == 1
+        assert ds.classification_counts[RecordClassification.UNSUPPORTED_CONTIG] == 1
+
+        comp = run_pipeline_evaluation(ds, fasta_path, STRICT_PROFILE, chunk_size=200, halo_size=22)
+        assert comp.recoverable_count == 4
+        assert comp.recovered_count == 4
+        assert comp.missed_count == 0
+        matched_chroms = {p.experimental.chromosome_ucsc for p in comp.matched_pairs}
+        assert matched_chroms == {"chr1", "chr2", "chrM", "chr3"}

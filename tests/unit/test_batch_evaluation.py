@@ -352,3 +352,94 @@ def test_batch_evaluation_real_pipeline_captures_valid_peak_memory_despite_stop(
     assert "CPUPipeline.run()" in batch.memory_telemetry_note
     if tracemalloc.is_tracing():
         tracemalloc.stop()
+
+
+def test_batch_evaluation_multichromosome_and_whole_chromosome_fasta(tmp_path: Path) -> None:
+    spacer_g1 = "GTCACCAATCCTGTCCCTAG"
+    spacer_g2 = "GAGTCCGAGCAGAAGAAGAA"
+
+    s1_chr1 = spacer_g1 + "TGG"
+    s1_chr2_rev = spacer_g1 + "AGG"
+    s2_chrm = spacer_g2 + "CGG"
+
+    seq_chr1 = ["A"] * 120
+    seq_chr1[20:43] = list(s1_chr1)  # chr1:21-43 (+)
+
+    seq_chr2 = ["C"] * 120
+    seq_chr2[50:73] = list(reverse_complement(s1_chr2_rev))  # chr2:51-73 (-)
+
+    seq_chrm = ["G"] * 120
+    seq_chrm[30:53] = list(s2_chrm)  # chrM:31-53 (+)
+
+    fasta_path = tmp_path / "whole_multichrom.fa"
+    fasta_path.write_text(
+        ">chr1\n"
+        + "".join(seq_chr1)
+        + "\n>NC_000002.12\n"
+        + "".join(seq_chr2)
+        + "\n>chrM\n"
+        + "".join(seq_chrm)
+        + "\n>NW_003315950.1 unplaced contig\n"
+        + ("T" * 80)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = DEFAULT_TABLE3_SHEET
+    ws.append(
+        [
+            "chrom",
+            "chromStart",
+            "chromEnd",
+            "name",
+            "CHANGEseq_reads",
+            "strand",
+            "offtarget_sequence",
+            None,
+            "chromStart:chromEnd",
+            "distance",
+            "target",
+        ]
+    )
+    rows: List[List[Any]] = [
+        ["chr1", 20, 43, "AAVS1_site_01", 400, "+", s1_chr1, None, "chr1:21-43:+", 0, spacer_g1 + "NGG"],
+        ["chr2", 50, 73, "AAVS1_site_01", 250, "-", s1_chr2_rev, None, "chr2:51-73:-", 0, spacer_g1 + "NGG"],
+        ["chrM", 30, 53, "EMX1", 150, "+", s2_chrm, None, "chrM:31-53:+", 0, spacer_g2 + "NGG"],
+        # Excluded chromosome not present in FASTA & unsupported contig
+        ["chr3", 10, 33, "EMX1", 40, "+", s2_chrm, None, "chr3:11-33:+", 0, spacer_g2 + "NGG"],
+        ["chrUn_GL000220v1", 10, 33, "EMX1", 20, "+", s2_chrm, None, "chrUn_GL000220v1:11-33:+", 0, spacer_g2 + "NGG"],
+    ]
+    for r in rows:
+        ws.append(r)
+
+    xlsx_path = tmp_path / "multichrom_changeseq.xlsx"
+    wb.save(xlsx_path)
+
+    out_dir = tmp_path / "batch_out"
+    batch = run_batch_changeseq_evaluation(
+        xlsx_path=xlsx_path,
+        reference_fasta=fasta_path,
+        output_dir=out_dir,
+        filename_prefix="multichrom_eval",
+    )
+
+    assert batch.guides_discovered == 2
+    assert batch.guides_succeeded == 2
+    assert batch.guides_failed == 0
+    assert batch.reference_region_label == "multi-chromosome (3 chromosomes: chr1, chr2, chrM)"
+    assert batch.validation_report.unsupported_reference_contigs == ("NW_003315950.1",)
+    assert batch.validation_report.parity_checked == 3
+    assert batch.validation_report.parity_matched == 3
+
+    assert batch.strict_report.recoverable_count == 3
+    assert batch.strict_report.recovered_count == 3
+    assert batch.strict_report.missed_count == 0
+    assert batch.relaxed_report.recoverable_count == 3
+    assert batch.relaxed_report.recovered_count == 3
+    assert any("Unsupported contigs" in lim for lim in batch.limitations)
+
+    payload = json.loads(batch.report_json_path.read_text(encoding="utf-8"))
+    assert payload["metadata"]["reference_region"] == "multi-chromosome (3 chromosomes: chr1, chr2, chrM)"
+    assert payload["validation_report"]["unsupported_reference_contigs"] == ["NW_003315950.1"]
