@@ -12,7 +12,17 @@ import sys
 import tempfile
 from typing import List, Optional
 
-from benchmarks.cpu_benchmark import CPUBenchmarkRunner
+from benchmarks.cpu_benchmark import (
+    CPUBenchmarkRunner,
+    MultiGuideBenchmarkRunner,
+)
+from benchmarks.models import (
+    BENCHMARK_PROFILES,
+    BenchmarkAlreadyRunningError,
+    BenchmarkProfile,
+    BenchmarkProgressSnapshot,
+    BenchmarkStatus,
+)
 from benchmarks.synthetic_generator import SyntheticGenomicGenerator
 from benchmarks.system_profiler import SystemProfiler
 
@@ -37,11 +47,51 @@ Examples:
     )
 
     parser.add_argument(
+        "--profile",
+        type=str,
+        default=BenchmarkProfile.QUICK.value,
+        choices=[p.value for p in BenchmarkProfile],
+        help="Benchmark profile preset: quick (5 guides/small), standard (20 guides/medium), full (explicit --allow-full required).",
+    )
+    parser.add_argument(
+        "--allow-full",
+        action="store_true",
+        help="Explicit opt-in required to execute the FULL benchmark profile.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Optional timeout in seconds (defaults to the active profile timeout).",
+    )
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=2.0,
+        help="Minimum interval in seconds between periodic progress reports (default: 2.0).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Optional JSONL checkpoint file for safe benchmark resumption.",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Archive existing checkpoint and start a fresh benchmark run.",
+    )
+    parser.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="Disable the duplicate-process PID lock guard.",
+    )
+    parser.add_argument(
         "--dataset",
         type=str,
-        default="synthetic_small",
+        default=None,
         choices=["synthetic_small", "synthetic_medium", "real_chr1", "custom"],
-        help="Dataset profile to benchmark (default: 'synthetic_small').",
+        help="Dataset profile to benchmark (defaults to the selected --profile preset).",
     )
     parser.add_argument(
         "--fasta",
@@ -60,27 +110,27 @@ Examples:
         "--chunk-sizes",
         type=int,
         nargs="+",
-        default=[100_000, 250_000, 500_000, 1_000_000],
+        default=None,
         help="Sequence of chunk core sizes in base pairs to evaluate.",
     )
     parser.add_argument(
         "--mismatch-thresholds",
         type=int,
         nargs="+",
-        default=[3],
+        default=None,
         help="Sequence of maximum mismatch thresholds to evaluate (e.g. 2 3 4).",
     )
     parser.add_argument(
         "--iterations",
         type=int,
-        default=3,
-        help="Number of timed benchmark repetitions per configuration (default: 3).",
+        default=None,
+        help="Number of timed benchmark repetitions per configuration.",
     )
     parser.add_argument(
         "--warmup",
         type=int,
-        default=1,
-        help="Number of untimed warm-up iterations (default: 1).",
+        default=None,
+        help="Number of untimed warm-up iterations.",
     )
     parser.add_argument(
         "--batch-size",
@@ -124,6 +174,22 @@ Examples:
 def main(args: Optional[List[str]] = None) -> int:
     """Main execution routine for the benchmarking CLI."""
     parsed = parse_arguments(args)
+    profile_enum = BenchmarkProfile(parsed.profile)
+    profile_spec = BENCHMARK_PROFILES[profile_enum]
+
+    if profile_enum == BenchmarkProfile.FULL and not parsed.allow_full:
+        print(
+            "[ERROR] FULL benchmark profile requires explicit opt-in (--allow-full).",
+            file=sys.stderr,
+        )
+        return 1
+
+    dataset_name_arg = parsed.dataset or profile_spec.dataset
+    chunk_sizes_arg = parsed.chunk_sizes or list(profile_spec.chunk_sizes)
+    mismatch_arg = parsed.mismatch_thresholds or list(profile_spec.mismatch_thresholds)
+    iterations_arg = parsed.iterations if parsed.iterations is not None else profile_spec.iterations
+    warmup_arg = parsed.warmup if parsed.warmup is not None else profile_spec.warmup_runs
+    timeout_arg = parsed.timeout if parsed.timeout is not None else profile_spec.default_timeout_seconds
 
     log_level = logging.DEBUG if parsed.verbose else logging.INFO
     logging.basicConfig(
@@ -137,6 +203,7 @@ def main(args: Optional[List[str]] = None) -> int:
     print("=" * 80)
     print("  GeneWeaver CPU Pipeline Performance & Scalability Benchmarking Suite")
     print("=" * 80)
+    print(f" Profile:        {profile_enum.value.upper()} (timeout={timeout_arg:.1f}s)")
     print(f" Platform:       {env.os_system} {env.os_release} ({env.os_machine})")
     print(f" Python:         {env.python_version} ({env.python_compiler})")
     print(f" Processor:      {env.processor}")
@@ -144,11 +211,11 @@ def main(args: Optional[List[str]] = None) -> int:
     print(f" Total RAM:      {env.total_ram_gb:.1f} GB" if env.total_ram_gb > 0 else " Total RAM:      Unknown")
     print(f" NumPy Version:  {env.numpy_version}")
     print("-" * 80)
-    print(f" Dataset Target: {parsed.dataset}")
+    print(f" Dataset Target: {dataset_name_arg}")
     print(f" Guide Sequence: {parsed.guide}")
-    print(f" Chunk Sizes:    {', '.join(f'{sz:,} bp' for sz in parsed.chunk_sizes)}")
-    print(f" Mismatch Thresh:{', '.join(str(m) for m in parsed.mismatch_thresholds)}")
-    print(f" Iterations:     {parsed.iterations} measured (+ {parsed.warmup} warm-up)")
+    print(f" Chunk Sizes:    {', '.join(f'{sz:,} bp' for sz in chunk_sizes_arg)}")
+    print(f" Mismatch Thresh:{', '.join(str(m) for m in mismatch_arg)}")
+    print(f" Iterations:     {iterations_arg} measured (+ {warmup_arg} warm-up)")
     print(f" Strand Search:  {'Forward strand only' if parsed.single_strand else 'Dual-strand (+ and -)'}")
     print("=" * 80)
     print()
@@ -156,9 +223,9 @@ def main(args: Optional[List[str]] = None) -> int:
     # Resolve dataset path
     temp_dir_obj = None
     target_fasta: Path
-    dataset_tag = parsed.dataset
+    dataset_tag = dataset_name_arg
 
-    if parsed.dataset == "synthetic_small":
+    if dataset_name_arg == "synthetic_small":
         size = parsed.synthetic_size or 100_000
         temp_dir_obj = tempfile.TemporaryDirectory(prefix="gw_bench_")
         target_fasta = Path(temp_dir_obj.name) / "synthetic_small.fa"
@@ -172,7 +239,7 @@ def main(args: Optional[List[str]] = None) -> int:
         )
         dataset_tag = f"synthetic_{size//1000}k"
 
-    elif parsed.dataset == "synthetic_medium":
+    elif dataset_name_arg == "synthetic_medium":
         size = parsed.synthetic_size or 1_000_000
         temp_dir_obj = tempfile.TemporaryDirectory(prefix="gw_bench_")
         target_fasta = Path(temp_dir_obj.name) / "synthetic_medium.fa"
@@ -186,7 +253,7 @@ def main(args: Optional[List[str]] = None) -> int:
         )
         dataset_tag = f"synthetic_{size//1000}k"
 
-    elif parsed.dataset == "real_chr1":
+    elif dataset_name_arg == "real_chr1":
         candidate_paths = [
             Path("data/raw/GRCh38/chr1_region.fasta.fa"),
             Path("Gene-Weaver/data/raw/GRCh38/chr1_region.fasta.fa"),
@@ -201,7 +268,7 @@ def main(args: Optional[List[str]] = None) -> int:
             return 1
         dataset_tag = "chr1_region"
 
-    elif parsed.dataset == "custom":
+    elif dataset_name_arg == "custom":
         if not parsed.fasta:
             print("[ERROR] --fasta path must be specified when using --dataset custom", file=sys.stderr)
             return 1
@@ -214,23 +281,42 @@ def main(args: Optional[List[str]] = None) -> int:
     runner = CPUBenchmarkRunner()
 
     def progress_callback(msg: str) -> None:
-        print(f"  {msg}")
+        print(f"  {msg}", flush=True)
+
+    def snapshot_callback(snap: BenchmarkProgressSnapshot) -> None:
+        print(
+            f"  [PROGRESS] guide={snap.guide_id} ({snap.guide_index}/{snap.total_guides}) "
+            f"chrom={snap.chromosome} candidates={snap.processed_candidates:,} "
+            f"elapsed={snap.elapsed_seconds:.2f}s rss={snap.rss_mb:.1f}MB py_mem={snap.python_memory_mb:.1f}MB",
+            flush=True,
+        )
 
     print("Executing benchmark matrix...\n")
     try:
         report = runner.run_benchmark_matrix(
             fasta_path=target_fasta,
             guide_sequence=parsed.guide,
-            chunk_sizes=parsed.chunk_sizes,
-            mismatch_thresholds=parsed.mismatch_thresholds,
-            iterations=parsed.iterations,
-            warmup_runs=parsed.warmup,
+            chunk_sizes=chunk_sizes_arg,
+            mismatch_thresholds=mismatch_arg,
+            iterations=iterations_arg,
+            warmup_runs=warmup_arg,
             batch_size=parsed.batch_size,
             search_reverse_strand=not parsed.single_strand,
             dataset_name=dataset_tag,
             output_dir=parsed.output_dir,
             progress_callback=progress_callback,
+            profile=profile_enum,
+            allow_full=parsed.allow_full,
+            timeout_seconds=timeout_arg,
+            snapshot_callback=snapshot_callback,
+            progress_interval_seconds=parsed.progress_interval,
+            use_lock=not parsed.no_lock,
+            checkpoint_path=parsed.checkpoint,
+            resume=not parsed.no_resume,
         )
+    except BenchmarkAlreadyRunningError as exc:
+        print(f"\n[LOCKED] {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"\n[ERROR] Benchmark execution failed: {exc}", file=sys.stderr)
         if parsed.verbose:
@@ -243,6 +329,16 @@ def main(args: Optional[List[str]] = None) -> int:
                 temp_dir_obj.cleanup()
             except Exception:
                 pass
+
+    if report.status == BenchmarkStatus.TIMEOUT:
+        print(f"\n[TIMEOUT] {report.error_message}", file=sys.stderr)
+        return 2
+    if report.status == BenchmarkStatus.CANCELLED:
+        print(f"\n[CANCELLED] {report.error_message}", file=sys.stderr)
+        return 130
+    if report.status != BenchmarkStatus.SUCCESS:
+        print(f"\n[FAILED] {report.error_message}", file=sys.stderr)
+        return 1
 
     print()
     print("=" * 80)

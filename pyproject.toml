@@ -68,5 +68,6 @@ addopts = "-v --strict-markers"
 markers = [
     "cuda: mark test as requiring NVIDIA CUDA GPU hardware and drivers",
     "slow: mark test as a long-running integration or benchmark test",
+    "benchmark: mark test as a performance benchmark test",
     "parity: mark test as validating CPU vs GPU output parity",
 ]

@@ -6,9 +6,110 @@ environment metadata, and comprehensive benchmark suite reports.
 """
 
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 import platform
 import sys
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+class BenchmarkProfile(str, Enum):
+    """Execution profiles bounding dataset size, guide count, and timeouts."""
+
+    QUICK = "quick"
+    STANDARD = "standard"
+    FULL = "full"
+
+
+class BenchmarkStatus(str, Enum):
+    """Terminal execution status for a benchmark session."""
+
+    SUCCESS = "success"
+    CANCELLED = "cancelled"
+    TIMEOUT = "timeout"
+    FAILED = "failed"
+
+
+class BenchmarkCancelledError(InterruptedError):
+    """Raised when a benchmark run is cancelled cooperatively."""
+
+
+class BenchmarkTimeoutError(TimeoutError):
+    """Raised when a benchmark run exceeds its configured timeout budget."""
+
+
+class BenchmarkAlreadyRunningError(RuntimeError):
+    """Raised when another benchmark process already holds the execution lock."""
+
+
+@dataclass(frozen=True)
+class BenchmarkProfileSpec:
+    """Preset workload and timeout limits for a BenchmarkProfile."""
+
+    profile: BenchmarkProfile
+    dataset: str
+    synthetic_size_bp: int
+    num_guides: int
+    chunk_sizes: Tuple[int, ...]
+    mismatch_thresholds: Tuple[int, ...]
+    iterations: int
+    warmup_runs: int
+    default_timeout_seconds: float
+    requires_explicit_opt_in: bool = False
+
+
+BENCHMARK_PROFILES: Dict[BenchmarkProfile, BenchmarkProfileSpec] = {
+    BenchmarkProfile.QUICK: BenchmarkProfileSpec(
+        profile=BenchmarkProfile.QUICK,
+        dataset="synthetic_small",
+        synthetic_size_bp=100_000,
+        num_guides=5,
+        chunk_sizes=(50_000,),
+        mismatch_thresholds=(3,),
+        iterations=1,
+        warmup_runs=0,
+        default_timeout_seconds=60.0,
+        requires_explicit_opt_in=False,
+    ),
+    BenchmarkProfile.STANDARD: BenchmarkProfileSpec(
+        profile=BenchmarkProfile.STANDARD,
+        dataset="synthetic_medium",
+        synthetic_size_bp=1_000_000,
+        num_guides=20,
+        chunk_sizes=(500_000,),
+        mismatch_thresholds=(4,),
+        iterations=1,
+        warmup_runs=1,
+        default_timeout_seconds=300.0,
+        requires_explicit_opt_in=False,
+    ),
+    BenchmarkProfile.FULL: BenchmarkProfileSpec(
+        profile=BenchmarkProfile.FULL,
+        dataset="real_chr1",
+        synthetic_size_bp=10_000_000,
+        num_guides=108,
+        chunk_sizes=(1_000_000, 5_000_000, 10_000_000),
+        mismatch_thresholds=(4,),
+        iterations=3,
+        warmup_runs=1,
+        default_timeout_seconds=1800.0,
+        requires_explicit_opt_in=True,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class BenchmarkProgressSnapshot:
+    """Periodic progress telemetry emitted while a benchmark is running."""
+
+    guide_id: str
+    guide_index: int
+    total_guides: int
+    chromosome: str
+    processed_candidates: int
+    elapsed_seconds: float
+    rss_mb: float
+    python_memory_mb: float
+    status: str = "running"
 
 
 @dataclass(frozen=True)
@@ -316,12 +417,26 @@ class BenchmarkSuiteReport:
     environment: EnvironmentInfo
     aggregated_results: List[AggregatedBenchmarkResult] = field(default_factory=list)
     raw_runs: List[BenchmarkRunResult] = field(default_factory=list)
+    profile: str = BenchmarkProfile.QUICK.value
+    status: BenchmarkStatus = BenchmarkStatus.SUCCESS
+    elapsed_seconds: float = 0.0
+    error_message: Optional[str] = None
+    report_csv_path: Optional[str] = None
+    report_json_path: Optional[str] = None
+
+    @property
+    def is_success(self) -> bool:
+        return self.status == BenchmarkStatus.SUCCESS
 
     def to_dict(self) -> Dict[str, Any]:
         """Converts complete benchmark suite report to serializable format."""
         return {
             "benchmark_title": self.benchmark_title,
             "timestamp_utc": self.timestamp_utc,
+            "profile": self.profile,
+            "status": self.status.value,
+            "elapsed_seconds": round(self.elapsed_seconds, 4),
+            "error_message": self.error_message,
             "environment": self.environment.to_dict(),
             "aggregated_results": [r.to_dict() for r in self.aggregated_results],
             "raw_runs": [r.to_dict() for r in self.raw_runs],

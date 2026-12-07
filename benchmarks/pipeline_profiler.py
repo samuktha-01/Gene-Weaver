@@ -7,12 +7,15 @@ reverse-strand alignment, PAM validation, mismatch scoring, candidate ranking, a
 
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
 from benchmarks.models import (
+    BenchmarkCancelledError,
+    BenchmarkProgressSnapshot,
     BenchmarkRunResult,
+    BenchmarkTimeoutError,
     MemoryMetrics,
     PipelineCounts,
     StageTimings,
@@ -49,6 +52,13 @@ class PipelineProfiler:
         run_id: int = 1,
         is_warmup: bool = False,
         dataset_name: str = "custom",
+        cancel_check: Optional[Callable[[], bool]] = None,
+        deadline: Optional[float] = None,
+        snapshot_callback: Optional[Callable[[BenchmarkProgressSnapshot], None]] = None,
+        progress_interval_seconds: float = 2.0,
+        guide_id: str = "guide_1",
+        guide_index: int = 1,
+        total_guides: int = 1,
     ) -> BenchmarkRunResult:
         """Executes a fully instrumented single run of the pipeline.
 
@@ -153,6 +163,40 @@ class PipelineProfiler:
         # Memory tracking
         with MemoryTracker() as mem_tracker:
             t_total_start = time.perf_counter()
+            last_report_time = t_total_start
+
+            def _check_guardrails(current_chrom: str) -> None:
+                nonlocal last_report_time
+                if cancel_check is not None and cancel_check():
+                    raise BenchmarkCancelledError(
+                        f"Benchmark cancelled during guide '{guide_id}' ({current_chrom})."
+                    )
+                now = time.perf_counter()
+                if deadline is not None and now >= deadline:
+                    raise BenchmarkTimeoutError(
+                        f"Benchmark timed out after {now - t_total_start:.2f}s "
+                        f"during guide '{guide_id}' ({current_chrom})."
+                    )
+                if (
+                    snapshot_callback is not None
+                    and progress_interval_seconds >= 0.0
+                    and (now - last_report_time) >= progress_interval_seconds
+                ):
+                    cur_mem = mem_tracker.get_metrics()
+                    snapshot_callback(
+                        BenchmarkProgressSnapshot(
+                            guide_id=guide_id,
+                            guide_index=guide_index,
+                            total_guides=total_guides,
+                            chromosome=current_chrom,
+                            processed_candidates=counts["raw_candidates"],
+                            elapsed_seconds=now - t_total_start,
+                            rss_mb=cur_mem.process_memory_rss_mb,
+                            python_memory_mb=cur_mem.python_peak_memory_mb,
+                            status="running",
+                        )
+                    )
+                    last_report_time = now
 
             # 1. Stream FASTA record metadata and bounded sequence segments
             t0 = time.perf_counter()
@@ -160,6 +204,7 @@ class PipelineProfiler:
             t_fasta_parsing += time.perf_counter() - t0
 
             while True:
+                _check_guardrails("fasta_stream")
                 t0 = time.perf_counter()
                 try:
                     record_meta, segments = next(record_stream_iter)
@@ -177,6 +222,7 @@ class PipelineProfiler:
                 )
 
                 while True:
+                    _check_guardrails(record_meta.identifier)
                     t_chunk_start = time.perf_counter()
                     t_parse_before = t_fasta_parsing
                     try:
