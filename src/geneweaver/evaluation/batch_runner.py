@@ -476,6 +476,8 @@ def run_batch_changeseq_evaluation(
     use_shared_scan: bool = True,
     guide_batch_size: Optional[int] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    use_disk_storage: bool = False,
+    candidate_store_dir: Optional[Union[Path, str]] = None,
 ) -> BatchEvaluationResult:
     """Execute reproducible STRICT + RELAXED CHANGE-seq evaluation across all eligible guides.
 
@@ -622,6 +624,8 @@ def run_batch_changeseq_evaluation(
                     batch_size=batch_size,
                     top_k=relaxed_profile.top_k,
                     allow_ambiguity=True,
+                    use_disk_storage=use_disk_storage,
+                    candidate_store_dir=candidate_store_dir,
                 ),
             )
             for gid in pending_guide_ids
@@ -695,6 +699,9 @@ def run_batch_changeseq_evaluation(
                 cancel_check=cancel_check,
                 on_guide_complete=_on_shared_complete,
                 on_guide_error=_on_shared_error,
+                use_disk_storage=use_disk_storage,
+                candidate_store_dir=candidate_store_dir,
+                retain_results=False,
             )
             shared_telemetry_dict = shared_res.telemetry.to_dict()
             if shared_res.telemetry.peak_rss_mb is not None:
@@ -721,6 +728,8 @@ def run_batch_changeseq_evaluation(
                         batch_size=batch_size,
                         top_k=strict_profile.top_k,
                         allow_ambiguity=True,
+                        use_disk_storage=use_disk_storage,
+                        candidate_store_dir=candidate_store_dir,
                     ),
                 )
                 for gid in pending_guide_ids
@@ -730,12 +739,16 @@ def run_batch_changeseq_evaluation(
                 guide_batch_size=guide_batch_size,
                 fail_fast=fail_fast,
                 cancel_check=cancel_check,
+                use_disk_storage=use_disk_storage,
+                candidate_store_dir=candidate_store_dir,
             )
             strict_shared = shared_runner.run(
                 guide_configs=strict_cfg_pairs,
                 guide_batch_size=guide_batch_size,
                 fail_fast=fail_fast,
                 cancel_check=cancel_check,
+                use_disk_storage=use_disk_storage,
+                candidate_store_dir=candidate_store_dir,
             )
             shared_telemetry_dict = {
                 "relaxed_pass": relaxed_shared.telemetry.to_dict(),
@@ -824,6 +837,8 @@ def run_batch_changeseq_evaluation(
                     batch_size=batch_size,
                     top_k=relaxed_profile.top_k,
                     allow_ambiguity=True,
+                    use_disk_storage=use_disk_storage,
+                    candidate_store_dir=candidate_store_dir,
                 )
                 relaxed_res = pipeline.run(relaxed_cfg)
                 if was_tracing_before and not tracemalloc.is_tracing():
@@ -863,6 +878,8 @@ def run_batch_changeseq_evaluation(
                         batch_size=batch_size,
                         top_k=strict_profile.top_k,
                         allow_ambiguity=True,
+                        use_disk_storage=use_disk_storage,
+                        candidate_store_dir=candidate_store_dir,
                     )
                     strict_was_tracing = tracemalloc.is_tracing()
                     strict_res = pipeline.run(strict_cfg)
@@ -1094,6 +1111,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--no-shared-scan", action="store_true")
+    parser.add_argument("--disk-storage", action="store_true")
     parser.add_argument("--guide-batch-size", type=int, default=None)
     parser.add_argument("--guide", action="append", dest="guides", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1118,6 +1136,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         status_callback=_on_status,
         use_shared_scan=not args.no_shared_scan,
         guide_batch_size=args.guide_batch_size,
+        use_disk_storage=args.disk_storage,
     )
 
     print()

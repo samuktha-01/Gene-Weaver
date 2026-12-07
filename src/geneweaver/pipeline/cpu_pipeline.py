@@ -22,6 +22,7 @@ from geneweaver.genomic_parser.exceptions import FastaParsingError, InvalidSeque
 from geneweaver.genomic_parser.fasta_reader import FastaReader
 from geneweaver.genomic_parser.records import FastaRecord, FastaRecordMetadata
 from geneweaver.genomic_parser.validator import SequenceValidator
+from geneweaver.result_manager.candidate_store import DiskBackedCandidateStore
 from geneweaver.result_manager.exporter import ResultExporter
 from geneweaver.result_manager.manifest import RunManifest
 from geneweaver.scoring.candidate_ranker import (
@@ -93,6 +94,8 @@ class PipelineConfig:
     output_csv: Optional[Union[Path, str]] = None
     output_json: Optional[Union[Path, str]] = None
     output_manifest: Optional[Union[Path, str]] = None
+    use_disk_storage: bool = False
+    candidate_store_dir: Optional[Union[Path, str]] = None
 
     def __post_init__(self) -> None:
         """Validates configuration parameters."""
@@ -304,84 +307,113 @@ class CPUPipeline:
         all_scored_hits: List[ScoredCandidateHit] = []
         record_metadata_map: Dict[str, FastaRecordMetadata] = {}
         segment_size = min(65_536, config.chunk_size)
+        candidate_store: Optional[DiskBackedCandidateStore] = (
+            DiskBackedCandidateStore(base_dir=config.candidate_store_dir)
+            if config.use_disk_storage
+            else None
+        )
 
         _report("Streaming genomic records...", 5.0)
 
-        # 2. Stream records and process chunk by chunk without retaining full chromosomes
-        for record_meta, segments in reader.stream_record_streams(segment_size=segment_size):
-            stats.total_records += 1
-            record_metadata_map[record_meta.identifier] = record_meta
+        try:
+            # 2. Stream records and process chunk by chunk without retaining full chromosomes
+            for record_meta, segments in reader.stream_record_streams(segment_size=segment_size):
+                stats.total_records += 1
+                record_metadata_map[record_meta.identifier] = record_meta
 
-            _report(
-                f"Processing record '{record_meta.identifier}'...",
-                10.0,
-            )
-
-            for chunk in chunker.stream_from_segments(
-                segments, chromosome=record_meta.identifier
-            ):
-                stats.total_chunks += 1
-
-                # Align candidates across chunk (both strands)
-                align_result = self._aligner.align(
-                    chunk=chunk,
-                    guide=guide_target,
-                    config=align_config,
+                _report(
+                    f"Processing record '{record_meta.identifier}'...",
+                    10.0,
                 )
-                stats.total_windows_evaluated += align_result.total_windows_evaluated
-                raw_hits = align_result.hits
-                stats.raw_candidates_detected += len(raw_hits)
 
-                for r in raw_hits:
-                    stats.mismatch_distribution[r.mismatch_count] = (
-                        stats.mismatch_distribution.get(r.mismatch_count, 0) + 1
+                for chunk in chunker.stream_from_segments(
+                    segments, chromosome=record_meta.identifier
+                ):
+                    stats.total_chunks += 1
+
+                    # Align candidates across chunk (both strands)
+                    align_result = self._aligner.align(
+                        chunk=chunk,
+                        guide=guide_target,
+                        config=align_config,
+                    )
+                    stats.total_windows_evaluated += align_result.total_windows_evaluated
+                    raw_hits = align_result.hits
+                    stats.raw_candidates_detected += len(raw_hits)
+
+                    for r in raw_hits:
+                        stats.mismatch_distribution[r.mismatch_count] = (
+                            stats.mismatch_distribution.get(r.mismatch_count, 0) + 1
+                        )
+
+                    if not raw_hits:
+                        continue
+
+                    # Validate PAM sequences
+                    val_hits = pam_validator.validate_candidates(
+                        raw_hits,
+                        canonical_only=config.canonical_pam_only,
+                        filter_incompatible=config.filter_incompatible_pam,
                     )
 
-                if not raw_hits:
-                    continue
+                    for v in val_hits:
+                        if v.is_valid_pam:
+                            stats.pam_compatible_candidates += 1
+                        else:
+                            stats.pam_incompatible_candidates += 1
 
-                # Validate PAM sequences
-                val_hits = pam_validator.validate_candidates(
-                    raw_hits,
-                    canonical_only=config.canonical_pam_only,
-                    filter_incompatible=config.filter_incompatible_pam,
+                    if not val_hits:
+                        continue
+
+                    # Analyze mismatches
+                    analyses = analyzer.analyze_batch(val_hits, guide=guide_target)
+
+                    # Score mismatches
+                    pairs = list(zip(val_hits, analyses))
+                    chunk_scored = scorer.score_candidates(pairs, config=scoring_cfg)
+                    stats.total_scored_candidates += len(chunk_scored)
+
+                    if candidate_store is not None:
+                        to_store = (
+                            self._classify_candidates(
+                                chunk_scored,
+                                config=config,
+                                fasta_records=record_metadata_map,
+                            )
+                            if config.target_start is not None
+                            else chunk_scored
+                        )
+                        candidate_store.append_candidates("__single__", to_store)
+                    else:
+                        all_scored_hits.extend(chunk_scored)
+
+                stats.total_base_pairs += record_meta.length
+
+            # 3. Classify on-target vs off-target & 4. Deterministic candidate ranking
+            if candidate_store is not None:
+                if config.target_start is None:
+                    candidate_store.classify_inferred_on_target("__single__")
+                _report(
+                    f"Ranking {stats.total_scored_candidates:,} disk-backed candidate hits...",
+                    85.0,
+                )
+                ranking_result = candidate_store.rank_guide("__single__", config=ranking_cfg)
+            else:
+                classified_hits = self._classify_candidates(
+                    all_scored_hits,
+                    config=config,
+                    fasta_records=record_metadata_map,
                 )
 
-                for v in val_hits:
-                    if v.is_valid_pam:
-                        stats.pam_compatible_candidates += 1
-                    else:
-                        stats.pam_incompatible_candidates += 1
+                _report(
+                    f"Ranking {len(classified_hits):,} accumulated candidate hits...",
+                    85.0,
+                )
 
-                if not val_hits:
-                    continue
-
-                # Analyze mismatches
-                analyses = analyzer.analyze_batch(val_hits, guide=guide_target)
-
-                # Score mismatches
-                pairs = list(zip(val_hits, analyses))
-                chunk_scored = scorer.score_candidates(pairs, config=scoring_cfg)
-                stats.total_scored_candidates += len(chunk_scored)
-
-                all_scored_hits.extend(chunk_scored)
-
-            stats.total_base_pairs += record_meta.length
-
-        # 3. Classify on-target vs off-target candidates
-        classified_hits = self._classify_candidates(
-            all_scored_hits,
-            config=config,
-            fasta_records=record_metadata_map,
-        )
-
-        _report(
-            f"Ranking {len(classified_hits):,} accumulated candidate hits...",
-            85.0,
-        )
-
-        # 4. Deterministic candidate ranking
-        ranking_result = ranker.rank(classified_hits, config=ranking_cfg)
+                ranking_result = ranker.rank(classified_hits, config=ranking_cfg)
+        finally:
+            if candidate_store is not None:
+                candidate_store.close()
         stats.retained_candidates = ranking_result.retained_count
         stats.on_target_candidates = sum(1 for h in ranking_result.hits if h.is_on_target)
         stats.off_target_candidates = sum(1 for h in ranking_result.hits if not h.is_on_target)
