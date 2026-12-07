@@ -17,6 +17,11 @@ from geneweaver.alignment.models import (
     RawCandidateHit,
     Strand,
 )
+from geneweaver.alignment.multi_guide_aligner import (
+    GuideScanSpec,
+    MultiGuideChunkAligner,
+    PreEncodedChunk,
+)
 from geneweaver.alignment.reverse_complement import (
     ReverseComplement,
     reverse_complement,
@@ -32,6 +37,9 @@ __all__ = [
     "SequenceAligner",
     "BaseSequenceAligner",
     "CPUAligner",
+    "GuideScanSpec",
+    "MultiGuideChunkAligner",
+    "PreEncodedChunk",
     "ReverseComplement",
     "reverse_complement",
 ]

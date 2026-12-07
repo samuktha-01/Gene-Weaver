@@ -44,6 +44,10 @@ from geneweaver.evaluation.prediction_comparator import (
 from geneweaver.genomic_parser.fasta_reader import FastaReader
 from geneweaver.genomic_parser.records import FastaRecordMetadata
 from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
+from geneweaver.pipeline.shared_pipeline import (
+    SharedMultiGuidePipeline,
+    SharedPipelineTelemetry,
+)
 from geneweaver.scoring.candidate_ranker import CandidateRanker, RankingConfig
 
 try:
@@ -149,6 +153,7 @@ class BatchEvaluationResult:
     peak_python_tracemalloc_mb: Optional[float]
     limitations: Tuple[str, ...]
     memory_telemetry_note: str = ""
+    shared_scan_telemetry: Optional[Dict[str, Any]] = None
     report_json_path: Optional[Path] = None
     report_csv_path: Optional[Path] = None
     report_md_path: Optional[Path] = None
@@ -186,6 +191,7 @@ class BatchEvaluationResult:
                     else None
                 ),
                 "memory_telemetry_note": self.memory_telemetry_note,
+                "shared_scan_telemetry": self.shared_scan_telemetry,
             },
             "validation_report": self.validation_report.to_dict(),
             "strict_report": self.strict_report.to_dict(),
@@ -467,6 +473,9 @@ def run_batch_changeseq_evaluation(
     resume: bool = True,
     refseq_to_ucsc: Mapping[str, str] = REFSEQ_TO_UCSC,
     ucsc_to_refseq: Mapping[str, str] = UCSC_TO_REFSEQ,
+    use_shared_scan: bool = True,
+    guide_batch_size: Optional[int] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> BatchEvaluationResult:
     """Execute reproducible STRICT + RELAXED CHANGE-seq evaluation across all eligible guides.
 
@@ -567,6 +576,7 @@ def run_batch_changeseq_evaluation(
     total_guides = len(selected_guide_ids)
     succeeded = sum(1 for gid in selected_guide_ids if gid in guide_records_by_id and guide_records_by_id[gid].status == "SUCCESS")
     failed = sum(1 for gid in selected_guide_ids if gid in guide_records_by_id and guide_records_by_id[gid].status != "SUCCESS")
+    shared_telemetry_dict: Optional[Dict[str, Any]] = None
 
     def _append_checkpoint(
         grec: GuideExecutionRecord,
@@ -586,48 +596,54 @@ def run_batch_changeseq_evaluation(
             handle.write(payload_line + "\n")
             handle.flush()
 
+    guide_index_map = {gid: idx for idx, gid in enumerate(selected_guide_ids, start=1)}
+    pending_guide_ids: List[str] = []
     for idx, gid in enumerate(selected_guide_ids, start=1):
         if gid in guide_records_by_id:
             if progress_callback is not None:
                 progress_callback(idx, total_guides, gid, f"RESUMED:{guide_records_by_id[gid].status}")
-            continue
+        else:
+            pending_guide_ids.append(gid)
 
-        spacer_20 = eligible_guides_raw[gid]
-        norm_gid = norm_id_by_guide.get(gid, gid)
-        g_start = time.perf_counter()
-
-        try:
-            was_tracing_before = tracemalloc.is_tracing()
-            relaxed_cfg = PipelineConfig(
-                fasta_path=resolved_fasta,
-                guide_sequence=spacer_20,
-                max_mismatches=relaxed_profile.max_mismatches,
-                max_seed_mismatches=relaxed_profile.seed_max_mismatches,
-                canonical_pam_only=relaxed_profile.canonical_pam_only,
-                filter_incompatible_pam=relaxed_profile.filter_incompatible_pam,
-                chunk_size=chunk_size,
-                halo_size=halo_size,
-                batch_size=batch_size,
-                top_k=relaxed_profile.top_k,
-                allow_ambiguity=True,
+    if use_shared_scan and pipeline_factory is CPUPipeline and pending_guide_ids:
+        shared_runner = SharedMultiGuidePipeline()
+        relaxed_cfg_pairs: List[Tuple[str, PipelineConfig]] = [
+            (
+                gid,
+                PipelineConfig(
+                    fasta_path=resolved_fasta,
+                    guide_sequence=eligible_guides_raw[gid],
+                    max_mismatches=relaxed_profile.max_mismatches,
+                    max_seed_mismatches=relaxed_profile.seed_max_mismatches,
+                    canonical_pam_only=relaxed_profile.canonical_pam_only,
+                    filter_incompatible_pam=relaxed_profile.filter_incompatible_pam,
+                    chunk_size=chunk_size,
+                    halo_size=halo_size,
+                    batch_size=batch_size,
+                    top_k=relaxed_profile.top_k,
+                    allow_ambiguity=True,
+                ),
             )
-            relaxed_res = pipeline.run(relaxed_cfg)
-            if was_tracing_before and not tracemalloc.is_tracing():
-                tracemalloc_interrupted = True
-            scored_count = relaxed_res.statistics.total_scored_candidates
-            guide_peak_mb = getattr(relaxed_res.statistics, "peak_memory_mb", 0.0)
-            if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
-                per_guide_traced_peaks.append(float(guide_peak_mb))
+            for gid in pending_guide_ids
+        ]
 
-            rel_norm = normalize_predictions(
-                guide_id=gid,
-                predictions=relaxed_res,
-                fasta_records=fasta_meta_map,
-                reference_region=dataset.reference_region,
-                refseq_to_ucsc=refseq_to_ucsc,
-            )
+        if can_share_scan:
+            def _on_shared_complete(gid: str, relaxed_res: Any) -> None:
+                nonlocal succeeded
+                spacer_20 = eligible_guides_raw[gid]
+                norm_gid = norm_id_by_guide.get(gid, gid)
+                scored_count = relaxed_res.statistics.total_scored_candidates
+                guide_peak_mb = getattr(relaxed_res.statistics, "peak_memory_mb", 0.0)
+                if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
+                    per_guide_traced_peaks.append(float(guide_peak_mb))
 
-            if can_share_scan:
+                rel_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=relaxed_res,
+                    fasta_records=fasta_meta_map,
+                    reference_region=dataset.reference_region,
+                    refseq_to_ucsc=refseq_to_ucsc,
+                )
                 strict_hits = _filter_hits_for_profile(relaxed_res.hits, strict_profile)
                 str_norm = normalize_predictions(
                     guide_id=gid,
@@ -636,82 +652,280 @@ def run_batch_changeseq_evaluation(
                     reference_region=dataset.reference_region,
                     refseq_to_ucsc=refseq_to_ucsc,
                 )
-            else:
-                strict_cfg = PipelineConfig(
-                    fasta_path=resolved_fasta,
-                    guide_sequence=spacer_20,
-                    max_mismatches=strict_profile.max_mismatches,
-                    max_seed_mismatches=strict_profile.seed_max_mismatches,
-                    canonical_pam_only=strict_profile.canonical_pam_only,
-                    filter_incompatible_pam=strict_profile.filter_incompatible_pam,
-                    chunk_size=chunk_size,
-                    halo_size=halo_size,
-                    batch_size=batch_size,
-                    top_k=strict_profile.top_k,
-                    allow_ambiguity=True,
-                )
-                strict_was_tracing = tracemalloc.is_tracing()
-                strict_res = pipeline.run(strict_cfg)
-                if strict_was_tracing and not tracemalloc.is_tracing():
-                    tracemalloc_interrupted = True
-                strict_peak_mb = getattr(strict_res.statistics, "peak_memory_mb", 0.0)
-                if isinstance(strict_peak_mb, (int, float)) and strict_peak_mb > 0.0:
-                    per_guide_traced_peaks.append(float(strict_peak_mb))
-                str_norm = normalize_predictions(
+                strict_preds_by_guide[gid] = str_norm
+                relaxed_preds_by_guide[gid] = rel_norm
+                grec = GuideExecutionRecord(
                     guide_id=gid,
-                    predictions=strict_res,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="SUCCESS",
+                    elapsed_seconds=float(relaxed_res.statistics.elapsed_seconds),
+                    predictions_strict_count=len(str_norm),
+                    predictions_relaxed_count=len(rel_norm),
+                    scored_candidates_count=scored_count,
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, str_norm, rel_norm)
+                succeeded += 1
+                if progress_callback is not None:
+                    progress_callback(guide_index_map[gid], total_guides, gid, "SUCCESS")
+
+            def _on_shared_error(gid: str, exc: Exception) -> None:
+                nonlocal failed
+                spacer_20 = eligible_guides_raw[gid]
+                norm_gid = norm_id_by_guide.get(gid, gid)
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="FAILED",
+                    elapsed_seconds=0.0,
+                    error_message=f"{type(exc).__name__}: {exc}",
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, (), ())
+                failed += 1
+                if progress_callback is not None:
+                    progress_callback(guide_index_map[gid], total_guides, gid, "FAILED")
+
+            shared_res = shared_runner.run(
+                guide_configs=relaxed_cfg_pairs,
+                guide_batch_size=guide_batch_size,
+                fail_fast=fail_fast,
+                cancel_check=cancel_check,
+                on_guide_complete=_on_shared_complete,
+                on_guide_error=_on_shared_error,
+            )
+            shared_telemetry_dict = shared_res.telemetry.to_dict()
+            if shared_res.telemetry.peak_rss_mb is not None:
+                peak_rss = (
+                    shared_res.telemetry.peak_rss_mb
+                    if peak_rss is None
+                    else max(peak_rss, shared_res.telemetry.peak_rss_mb)
+                )
+            shared_res.results_by_guide.clear()
+        else:
+            # Non-subset STRICT vs RELAXED profiles still share one FASTA read per profile
+            strict_cfg_pairs: List[Tuple[str, PipelineConfig]] = [
+                (
+                    gid,
+                    PipelineConfig(
+                        fasta_path=resolved_fasta,
+                        guide_sequence=eligible_guides_raw[gid],
+                        max_mismatches=strict_profile.max_mismatches,
+                        max_seed_mismatches=strict_profile.seed_max_mismatches,
+                        canonical_pam_only=strict_profile.canonical_pam_only,
+                        filter_incompatible_pam=strict_profile.filter_incompatible_pam,
+                        chunk_size=chunk_size,
+                        halo_size=halo_size,
+                        batch_size=batch_size,
+                        top_k=strict_profile.top_k,
+                        allow_ambiguity=True,
+                    ),
+                )
+                for gid in pending_guide_ids
+            ]
+            relaxed_shared = shared_runner.run(
+                guide_configs=relaxed_cfg_pairs,
+                guide_batch_size=guide_batch_size,
+                fail_fast=fail_fast,
+                cancel_check=cancel_check,
+            )
+            strict_shared = shared_runner.run(
+                guide_configs=strict_cfg_pairs,
+                guide_batch_size=guide_batch_size,
+                fail_fast=fail_fast,
+                cancel_check=cancel_check,
+            )
+            shared_telemetry_dict = {
+                "relaxed_pass": relaxed_shared.telemetry.to_dict(),
+                "strict_pass": strict_shared.telemetry.to_dict(),
+                "fasta_read_count": (
+                    relaxed_shared.telemetry.fasta_read_count
+                    + strict_shared.telemetry.fasta_read_count
+                ),
+            }
+            for gid in pending_guide_ids:
+                spacer_20 = eligible_guides_raw[gid]
+                norm_gid = norm_id_by_guide.get(gid, gid)
+                err_msg = relaxed_shared.errors_by_guide.get(gid) or strict_shared.errors_by_guide.get(gid)
+                if err_msg is not None or gid not in relaxed_shared.results_by_guide or gid not in strict_shared.results_by_guide:
+                    grec = GuideExecutionRecord(
+                        guide_id=gid,
+                        normalized_guide_id=norm_gid,
+                        spacer_sequence=spacer_20,
+                        status="FAILED",
+                        elapsed_seconds=0.0,
+                        error_message=err_msg or "Shared scan execution failed",
+                    )
+                    guide_records_by_id[gid] = grec
+                    _append_checkpoint(grec, (), ())
+                    failed += 1
+                    if progress_callback is not None:
+                        progress_callback(guide_index_map[gid], total_guides, gid, "FAILED")
+                    continue
+
+                rel_res = relaxed_shared.results_by_guide[gid]
+                str_res = strict_shared.results_by_guide[gid]
+                rel_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=rel_res,
                     fasta_records=fasta_meta_map,
                     reference_region=dataset.reference_region,
                     refseq_to_ucsc=refseq_to_ucsc,
                 )
-                del strict_res
+                str_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=str_res,
+                    fasta_records=fasta_meta_map,
+                    reference_region=dataset.reference_region,
+                    refseq_to_ucsc=refseq_to_ucsc,
+                )
+                strict_preds_by_guide[gid] = str_norm
+                relaxed_preds_by_guide[gid] = rel_norm
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="SUCCESS",
+                    elapsed_seconds=float(rel_res.statistics.elapsed_seconds + str_res.statistics.elapsed_seconds),
+                    predictions_strict_count=len(str_norm),
+                    predictions_relaxed_count=len(rel_norm),
+                    scored_candidates_count=rel_res.statistics.total_scored_candidates,
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, str_norm, rel_norm)
+                succeeded += 1
+                if progress_callback is not None:
+                    progress_callback(guide_index_map[gid], total_guides, gid, "SUCCESS")
+    else:
+        for idx, gid in enumerate(selected_guide_ids, start=1):
+            if gid in guide_records_by_id:
+                continue
 
-            strict_preds_by_guide[gid] = str_norm
-            relaxed_preds_by_guide[gid] = rel_norm
-            del relaxed_res
+            if cancel_check is not None and cancel_check():
+                raise InterruptedError("Batch evaluation cancelled")
 
-            g_elapsed = time.perf_counter() - g_start
-            grec = GuideExecutionRecord(
-                guide_id=gid,
-                normalized_guide_id=norm_gid,
-                spacer_sequence=spacer_20,
-                status="SUCCESS",
-                elapsed_seconds=g_elapsed,
-                predictions_strict_count=len(str_norm),
-                predictions_relaxed_count=len(rel_norm),
-                scored_candidates_count=scored_count,
-            )
-            guide_records_by_id[gid] = grec
-            _append_checkpoint(grec, str_norm, rel_norm)
-            succeeded += 1
-            if progress_callback is not None:
-                progress_callback(idx, total_guides, gid, "SUCCESS")
+            spacer_20 = eligible_guides_raw[gid]
+            norm_gid = norm_id_by_guide.get(gid, gid)
+            g_start = time.perf_counter()
 
-        except Exception as exc:
-            g_elapsed = time.perf_counter() - g_start
-            err_msg = f"{type(exc).__name__}: {exc}"
-            grec = GuideExecutionRecord(
-                guide_id=gid,
-                normalized_guide_id=norm_gid,
-                spacer_sequence=spacer_20,
-                status="FAILED",
-                elapsed_seconds=g_elapsed,
-                error_message=err_msg,
-            )
-            guide_records_by_id[gid] = grec
-            _append_checkpoint(grec, (), ())
-            failed += 1
-            if progress_callback is not None:
-                progress_callback(idx, total_guides, gid, "FAILED")
-            if fail_fast:
-                raise
+            try:
+                was_tracing_before = tracemalloc.is_tracing()
+                relaxed_cfg = PipelineConfig(
+                    fasta_path=resolved_fasta,
+                    guide_sequence=spacer_20,
+                    max_mismatches=relaxed_profile.max_mismatches,
+                    max_seed_mismatches=relaxed_profile.seed_max_mismatches,
+                    canonical_pam_only=relaxed_profile.canonical_pam_only,
+                    filter_incompatible_pam=relaxed_profile.filter_incompatible_pam,
+                    chunk_size=chunk_size,
+                    halo_size=halo_size,
+                    batch_size=batch_size,
+                    top_k=relaxed_profile.top_k,
+                    allow_ambiguity=True,
+                )
+                relaxed_res = pipeline.run(relaxed_cfg)
+                if was_tracing_before and not tracemalloc.is_tracing():
+                    tracemalloc_interrupted = True
+                scored_count = relaxed_res.statistics.total_scored_candidates
+                guide_peak_mb = getattr(relaxed_res.statistics, "peak_memory_mb", 0.0)
+                if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
+                    per_guide_traced_peaks.append(float(guide_peak_mb))
 
-        # Keep RSS and temporary allocations bounded across 97 guides
-        rss_now = _sample_rss_mb()
-        if rss_now is not None:
-            peak_rss = rss_now if peak_rss is None else max(peak_rss, rss_now)
-        if idx % 10 == 0:
-            gc.collect()
+                rel_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=relaxed_res,
+                    fasta_records=fasta_meta_map,
+                    reference_region=dataset.reference_region,
+                    refseq_to_ucsc=refseq_to_ucsc,
+                )
+
+                if can_share_scan:
+                    strict_hits = _filter_hits_for_profile(relaxed_res.hits, strict_profile)
+                    str_norm = normalize_predictions(
+                        guide_id=gid,
+                        predictions=strict_hits,
+                        fasta_records=fasta_meta_map,
+                        reference_region=dataset.reference_region,
+                        refseq_to_ucsc=refseq_to_ucsc,
+                    )
+                else:
+                    strict_cfg = PipelineConfig(
+                        fasta_path=resolved_fasta,
+                        guide_sequence=spacer_20,
+                        max_mismatches=strict_profile.max_mismatches,
+                        max_seed_mismatches=strict_profile.seed_max_mismatches,
+                        canonical_pam_only=strict_profile.canonical_pam_only,
+                        filter_incompatible_pam=strict_profile.filter_incompatible_pam,
+                        chunk_size=chunk_size,
+                        halo_size=halo_size,
+                        batch_size=batch_size,
+                        top_k=strict_profile.top_k,
+                        allow_ambiguity=True,
+                    )
+                    strict_was_tracing = tracemalloc.is_tracing()
+                    strict_res = pipeline.run(strict_cfg)
+                    if strict_was_tracing and not tracemalloc.is_tracing():
+                        tracemalloc_interrupted = True
+                    strict_peak_mb = getattr(strict_res.statistics, "peak_memory_mb", 0.0)
+                    if isinstance(strict_peak_mb, (int, float)) and strict_peak_mb > 0.0:
+                        per_guide_traced_peaks.append(float(strict_peak_mb))
+                    str_norm = normalize_predictions(
+                        guide_id=gid,
+                        predictions=strict_res,
+                        fasta_records=fasta_meta_map,
+                        reference_region=dataset.reference_region,
+                        refseq_to_ucsc=refseq_to_ucsc,
+                    )
+                    del strict_res
+
+                strict_preds_by_guide[gid] = str_norm
+                relaxed_preds_by_guide[gid] = rel_norm
+                del relaxed_res
+
+                g_elapsed = time.perf_counter() - g_start
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="SUCCESS",
+                    elapsed_seconds=g_elapsed,
+                    predictions_strict_count=len(str_norm),
+                    predictions_relaxed_count=len(rel_norm),
+                    scored_candidates_count=scored_count,
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, str_norm, rel_norm)
+                succeeded += 1
+                if progress_callback is not None:
+                    progress_callback(idx, total_guides, gid, "SUCCESS")
+
+            except Exception as exc:
+                g_elapsed = time.perf_counter() - g_start
+                err_msg = f"{type(exc).__name__}: {exc}"
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="FAILED",
+                    elapsed_seconds=g_elapsed,
+                    error_message=err_msg,
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, (), ())
+                failed += 1
+                if progress_callback is not None:
+                    progress_callback(idx, total_guides, gid, "FAILED")
+                if fail_fast:
+                    raise
+
+            # Keep RSS and temporary allocations bounded across 97 guides
+            rss_now = _sample_rss_mb()
+            if rss_now is not None:
+                peak_rss = rss_now if peak_rss is None else max(peak_rss, rss_now)
+            if idx % 10 == 0:
+                gc.collect()
 
     guide_records = [guide_records_by_id[gid] for gid in selected_guide_ids]
 
@@ -853,6 +1067,7 @@ def run_batch_changeseq_evaluation(
         peak_python_tracemalloc_mb=peak_traced_mb,
         limitations=tuple(limitations),
         memory_telemetry_note=memory_telemetry_note,
+        shared_scan_telemetry=shared_telemetry_dict,
     )
 
     if output_dir is not None:
@@ -878,6 +1093,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--prefix", type=str, default="changeseq_97guide_eval")
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--no-shared-scan", action="store_true")
+    parser.add_argument("--guide-batch-size", type=int, default=None)
     parser.add_argument("--guide", action="append", dest="guides", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -899,6 +1116,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         resume=not args.no_resume,
         progress_callback=_on_progress,
         status_callback=_on_status,
+        use_shared_scan=not args.no_shared_scan,
+        guide_batch_size=args.guide_batch_size,
     )
 
     print()

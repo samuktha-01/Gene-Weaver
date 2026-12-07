@@ -10,10 +10,20 @@ from geneweaver.pipeline.cpu_pipeline import (
     PipelineResult,
     PipelineStatistics,
 )
+from geneweaver.pipeline.shared_pipeline import (
+    SharedMultiGuidePipeline,
+    SharedPipelineResult,
+    SharedPipelineTelemetry,
+    SharedScanCancelledError,
+)
 
 __all__ = [
     "CPUPipeline",
     "PipelineConfig",
     "PipelineResult",
     "PipelineStatistics",
+    "SharedMultiGuidePipeline",
+    "SharedPipelineResult",
+    "SharedPipelineTelemetry",
+    "SharedScanCancelledError",
 ]

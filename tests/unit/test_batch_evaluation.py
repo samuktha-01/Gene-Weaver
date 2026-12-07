@@ -343,13 +343,25 @@ def test_batch_evaluation_real_pipeline_captures_valid_peak_memory_despite_stop(
     if tracemalloc.is_tracing():
         tracemalloc.stop()
 
-    batch = run_batch_changeseq_evaluation(
+    batch_legacy = run_batch_changeseq_evaluation(
         xlsx_path=xlsx_path,
         reference_fasta=fasta_path,
+        use_shared_scan=False,
     )
-    assert batch.peak_python_tracemalloc_mb is not None
-    assert batch.peak_python_tracemalloc_mb > 0.0
-    assert "CPUPipeline.run()" in batch.memory_telemetry_note
+    assert batch_legacy.peak_python_tracemalloc_mb is not None
+    assert batch_legacy.peak_python_tracemalloc_mb > 0.0
+    assert "CPUPipeline.run()" in batch_legacy.memory_telemetry_note
+    if tracemalloc.is_tracing():
+        tracemalloc.stop()
+
+    batch_shared = run_batch_changeseq_evaluation(
+        xlsx_path=xlsx_path,
+        reference_fasta=fasta_path,
+        use_shared_scan=True,
+    )
+    assert batch_shared.peak_python_tracemalloc_mb is not None
+    assert batch_shared.peak_python_tracemalloc_mb > 0.0
+    assert "continuous" in batch_shared.memory_telemetry_note
     if tracemalloc.is_tracing():
         tracemalloc.stop()
 
