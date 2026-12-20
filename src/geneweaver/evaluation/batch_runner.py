@@ -641,7 +641,10 @@ def run_batch_changeseq_evaluation(
                         ) from exc
 
                     guide_records_by_id[gid_saved] = grec_saved
-                    _record_guide_predictions(gid_saved, str_tuple, rel_tuple)
+                    if grec_saved.status == "SUCCESS":
+                        _record_guide_predictions(gid_saved, str_tuple, rel_tuple)
+                    else:
+                        _clear_guide_predictions(gid_saved)
                     if pred_store is not None and line_no % 20 == 0:
                         gc.collect()
         elif not resume and ckpt_file.exists():
@@ -880,7 +883,6 @@ def run_batch_changeseq_evaluation(
                     predictions_relaxed_count=rel_count,
                     scored_candidates_count=scored_count,
                 )
-                guide_records_by_id[gid] = grec
                 if ckpt_file is not None:
                     rel_for_ckpt: Sequence[NormalizedPrediction] = (
                         list(pred_store.iter_guide_predictions("relaxed", gid))
@@ -888,6 +890,7 @@ def run_batch_changeseq_evaluation(
                         else relaxed_preds_by_guide[gid]
                     )
                     _append_checkpoint(grec, str_norm, rel_for_ckpt)
+                guide_records_by_id[gid] = grec
                 succeeded += 1
                 if progress_callback is not None:
                     progress_callback(guide_index_map[gid], total_guides, gid, "SUCCESS")

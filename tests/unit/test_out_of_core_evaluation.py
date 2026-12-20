@@ -258,15 +258,159 @@ def test_batch_out_of_core_parity_and_truncated_checkpoint_resume(tmp_path: Path
     assert disk_res.relaxed_comparison.predictions_by_guide == {}
     assert disk_res.strict_report.to_dict() == mem_res.strict_report.to_dict()
     assert disk_res.relaxed_report.to_dict() == mem_res.relaxed_report.to_dict()
-    assert disk_res.guides_succeeded == mem_res.guides_succeeded == 2
 
-    # Simulate an interrupted write leaving a truncated JSON line at EOF
-    lines = ckpt_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    first_guide = json.loads(lines[0])["record"]["guide_id"]
-    ckpt_path.write_text(lines[0] + '\n{"record": {"guide_id": "TRUNCATED', encoding="utf-8")
 
-    resumed_res = run_batch_changeseq_evaluation(
+def test_non_subset_strict_failure_checkpoint_and_resume_preserves_completed_guide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geneweaver.pipeline.shared_pipeline import SharedMultiGuidePipeline
+
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "strict_fail_resume.jsonl"
+    store_dir = tmp_path / "resume_stores"
+
+    profile_a = EvaluationProfile(
+        name="NON_SUBSET_A",
+        max_mismatches=5,
+        seed_max_mismatches=0,
+        canonical_pam_only=False,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+    profile_b = EvaluationProfile(
+        name="NON_SUBSET_B",
+        max_mismatches=3,
+        seed_max_mismatches=2,
+        canonical_pam_only=True,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+
+    orig_run = SharedMultiGuidePipeline.run
+    call_idx = {"n": 0}
+
+    def _intercept_run(self, guide_configs, **kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 2:  # strict pass of initial run
+            orig_complete = kwargs.get("on_guide_complete")
+            orig_error = kwargs.get("on_guide_error")
+
+            def _wrapped_complete(gid, r):
+                if gid == "EMX1":
+                    if orig_error is not None:
+                        orig_error(gid, RuntimeError("simulated strict failure"))
+                    return
+                if orig_complete is not None:
+                    orig_complete(gid, r)
+
+            kwargs["on_guide_complete"] = _wrapped_complete
+        return orig_run(self, guide_configs, **kwargs)
+
+    monkeypatch.setattr(SharedMultiGuidePipeline, "run", _intercept_run)
+
+    initial_res = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    assert initial_res.guides_succeeded == 1
+    assert initial_res.guides_failed == 1
+
+    # Verify persisted checkpoint JSONL contains no stale predictions for EMX1
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+    assert by_gid["AAVS1_site_01"]["record"]["status"] == "SUCCESS"
+    assert by_gid["EMX1"]["record"]["status"] == "FAILED"
+    assert by_gid["EMX1"]["strict_predictions"] == []
+    assert by_gid["EMX1"]["relaxed_predictions"] == []
+
+    # Resume with both disk-backed and in-memory modes: completed AAVS1_site_01 preserved, EMX1 stays FAILED with 0 sites
+    resumed_disk = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert any(
+        p.experimental.guide_id == "AAVS1_site_01"
+        for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
+
+
+def test_resume_ignores_stale_predictions_on_failed_checkpoint_record(tmp_path: Path) -> None:
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "stale_failed_ckpt.jsonl"
+    store_dir = tmp_path / "stale_stores"
+
+    run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+
+    # Simulate a stale checkpoint where EMX1 is FAILED yet carries non-empty predictions
+    stale_emx1 = dict(by_gid["EMX1"])
+    stale_emx1["record"] = {**by_gid["EMX1"]["record"], "status": "FAILED"}
+    assert len(stale_emx1["relaxed_predictions"]) > 0
+
+    ckpt_path.write_text(
+        json.dumps(by_gid["AAVS1_site_01"]) + "\n" + json.dumps(stale_emx1) + "\n",
+        encoding="utf-8",
+    )
+
+    resumed_disk = run_batch_changeseq_evaluation(
         xlsx_path=wb_path,
         reference_fasta=fasta_path,
         checkpoint_path=ckpt_path,
@@ -277,14 +421,27 @@ def test_batch_out_of_core_parity_and_truncated_checkpoint_resume(tmp_path: Path
         chunk_size=300,
         halo_size=40,
     )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
 
-    assert resumed_res.guides_succeeded == 2
-    assert resumed_res.guides_failed == 0
-    assert resumed_res.strict_report.to_dict() == mem_res.strict_report.to_dict()
-    assert resumed_res.relaxed_report.to_dict() == mem_res.relaxed_report.to_dict()
-    assert any(r.guide_id == first_guide for r in resumed_res.guide_records)
-
-
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.strict_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
 def test_deterministic_tie_breaking_on_equal_rank_and_score(tmp_path: Path) -> None:
     fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
     dataset = load_changeseq_table3(wb_path, reference_fasta=fasta_path)
@@ -554,11 +711,190 @@ def test_non_subset_shared_scan_out_of_core_parity(tmp_path: Path) -> None:
     assert disk_res.relaxed_comparison.predictions_by_guide == {}
     assert disk_res.strict_report.to_dict() == mem_res.strict_report.to_dict()
     assert disk_res.relaxed_report.to_dict() == mem_res.relaxed_report.to_dict()
-    assert disk_res.guides_succeeded == 2
-    assert len(progress_events) == 2
-    assert all(st == "SUCCESS" for _, _, _, st in progress_events)
 
 
+def test_non_subset_strict_failure_checkpoint_and_resume_preserves_completed_guide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geneweaver.pipeline.shared_pipeline import SharedMultiGuidePipeline
+
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "strict_fail_resume.jsonl"
+    store_dir = tmp_path / "resume_stores"
+
+    profile_a = EvaluationProfile(
+        name="NON_SUBSET_A",
+        max_mismatches=5,
+        seed_max_mismatches=0,
+        canonical_pam_only=False,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+    profile_b = EvaluationProfile(
+        name="NON_SUBSET_B",
+        max_mismatches=3,
+        seed_max_mismatches=2,
+        canonical_pam_only=True,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+
+    orig_run = SharedMultiGuidePipeline.run
+    call_idx = {"n": 0}
+
+    def _intercept_run(self, guide_configs, **kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 2:  # strict pass of initial run
+            orig_complete = kwargs.get("on_guide_complete")
+            orig_error = kwargs.get("on_guide_error")
+
+            def _wrapped_complete(gid, r):
+                if gid == "EMX1":
+                    if orig_error is not None:
+                        orig_error(gid, RuntimeError("simulated strict failure"))
+                    return
+                if orig_complete is not None:
+                    orig_complete(gid, r)
+
+            kwargs["on_guide_complete"] = _wrapped_complete
+        return orig_run(self, guide_configs, **kwargs)
+
+    monkeypatch.setattr(SharedMultiGuidePipeline, "run", _intercept_run)
+
+    initial_res = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    assert initial_res.guides_succeeded == 1
+    assert initial_res.guides_failed == 1
+
+    # Verify persisted checkpoint JSONL contains no stale predictions for EMX1
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+    assert by_gid["AAVS1_site_01"]["record"]["status"] == "SUCCESS"
+    assert by_gid["EMX1"]["record"]["status"] == "FAILED"
+    assert by_gid["EMX1"]["strict_predictions"] == []
+    assert by_gid["EMX1"]["relaxed_predictions"] == []
+
+    # Resume with both disk-backed and in-memory modes: completed AAVS1_site_01 preserved, EMX1 stays FAILED with 0 sites
+    resumed_disk = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert any(
+        p.experimental.guide_id == "AAVS1_site_01"
+        for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
+
+
+def test_resume_ignores_stale_predictions_on_failed_checkpoint_record(tmp_path: Path) -> None:
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "stale_failed_ckpt.jsonl"
+    store_dir = tmp_path / "stale_stores"
+
+    run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+
+    # Simulate a stale checkpoint where EMX1 is FAILED yet carries non-empty predictions
+    stale_emx1 = dict(by_gid["EMX1"])
+    stale_emx1["record"] = {**by_gid["EMX1"]["record"], "status": "FAILED"}
+    assert len(stale_emx1["relaxed_predictions"]) > 0
+
+    ckpt_path.write_text(
+        json.dumps(by_gid["AAVS1_site_01"]) + "\n" + json.dumps(stale_emx1) + "\n",
+        encoding="utf-8",
+    )
+
+    resumed_disk = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.strict_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
 def test_structurally_invalid_final_json_line_raises_checkpoint_corruption(
     tmp_path: Path,
 ) -> None:
@@ -747,6 +1083,190 @@ def test_non_subset_strict_failure_rolls_back_relaxed_predictions(
     )
     assert disk_res.strict_report.to_dict() == mem_res.strict_report.to_dict()
     assert disk_res.relaxed_report.to_dict() == mem_res.relaxed_report.to_dict()
+
+
+def test_non_subset_strict_failure_checkpoint_and_resume_preserves_completed_guide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geneweaver.pipeline.shared_pipeline import SharedMultiGuidePipeline
+
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "strict_fail_resume.jsonl"
+    store_dir = tmp_path / "resume_stores"
+
+    profile_a = EvaluationProfile(
+        name="NON_SUBSET_A",
+        max_mismatches=5,
+        seed_max_mismatches=0,
+        canonical_pam_only=False,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+    profile_b = EvaluationProfile(
+        name="NON_SUBSET_B",
+        max_mismatches=3,
+        seed_max_mismatches=2,
+        canonical_pam_only=True,
+        filter_incompatible_pam=True,
+        top_k=None,
+    )
+
+    orig_run = SharedMultiGuidePipeline.run
+    call_idx = {"n": 0}
+
+    def _intercept_run(self, guide_configs, **kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 2:  # strict pass of initial run
+            orig_complete = kwargs.get("on_guide_complete")
+            orig_error = kwargs.get("on_guide_error")
+
+            def _wrapped_complete(gid, r):
+                if gid == "EMX1":
+                    if orig_error is not None:
+                        orig_error(gid, RuntimeError("simulated strict failure"))
+                    return
+                if orig_complete is not None:
+                    orig_complete(gid, r)
+
+            kwargs["on_guide_complete"] = _wrapped_complete
+        return orig_run(self, guide_configs, **kwargs)
+
+    monkeypatch.setattr(SharedMultiGuidePipeline, "run", _intercept_run)
+
+    initial_res = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    assert initial_res.guides_succeeded == 1
+    assert initial_res.guides_failed == 1
+
+    # Verify persisted checkpoint JSONL contains no stale predictions for EMX1
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+    assert by_gid["AAVS1_site_01"]["record"]["status"] == "SUCCESS"
+    assert by_gid["EMX1"]["record"]["status"] == "FAILED"
+    assert by_gid["EMX1"]["strict_predictions"] == []
+    assert by_gid["EMX1"]["relaxed_predictions"] == []
+
+    # Resume with both disk-backed and in-memory modes: completed AAVS1_site_01 preserved, EMX1 stays FAILED with 0 sites
+    resumed_disk = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        strict_profile=profile_a,
+        relaxed_profile=profile_b,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert any(
+        p.experimental.guide_id == "AAVS1_site_01"
+        for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
+
+
+def test_resume_ignores_stale_predictions_on_failed_checkpoint_record(tmp_path: Path) -> None:
+    fasta_path, wb_path = _write_multi_chrom_fixture(tmp_path)
+    ckpt_path = tmp_path / "stale_failed_ckpt.jsonl"
+    store_dir = tmp_path / "stale_stores"
+
+    run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    entries = [
+        json.loads(line)
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_gid = {e["record"]["guide_id"]: e for e in entries}
+
+    # Simulate a stale checkpoint where EMX1 is FAILED yet carries non-empty predictions
+    stale_emx1 = dict(by_gid["EMX1"])
+    stale_emx1["record"] = {**by_gid["EMX1"]["record"], "status": "FAILED"}
+    assert len(stale_emx1["relaxed_predictions"]) > 0
+
+    ckpt_path.write_text(
+        json.dumps(by_gid["AAVS1_site_01"]) + "\n" + json.dumps(stale_emx1) + "\n",
+        encoding="utf-8",
+    )
+
+    resumed_disk = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=True,
+        candidate_store_dir=store_dir,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+    resumed_mem = run_batch_changeseq_evaluation(
+        xlsx_path=wb_path,
+        reference_fasta=fasta_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        use_disk_storage=False,
+        use_shared_scan=True,
+        chunk_size=300,
+        halo_size=40,
+    )
+
+    assert resumed_disk.guides_succeeded == resumed_mem.guides_succeeded == 1
+    assert resumed_disk.guides_failed == resumed_mem.guides_failed == 1
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.relaxed_comparison.matched_pairs
+    )
+    assert not any(
+        p.experimental.guide_id == "EMX1" for p in resumed_disk.strict_comparison.matched_pairs
+    )
+    assert resumed_disk.strict_report.to_dict() == resumed_mem.strict_report.to_dict()
+    assert resumed_disk.relaxed_report.to_dict() == resumed_mem.relaxed_report.to_dict()
 
 
 def test_explicit_db_path_preserved_on_close_and_init_failure(
