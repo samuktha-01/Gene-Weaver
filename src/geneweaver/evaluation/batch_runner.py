@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 import tracemalloc
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import weakref
 
 from geneweaver.evaluation.changeseq_loader import (
     DEFAULT_TABLE3_SHEET,
@@ -39,8 +40,10 @@ from geneweaver.evaluation.prediction_comparator import (
     ComparisonResult,
     NormalizedPrediction,
     compare_predictions,
+    compare_predictions_from_store,
     normalize_predictions,
 )
+from geneweaver.evaluation.prediction_store import DiskBackedPredictionStore
 from geneweaver.genomic_parser.fasta_reader import FastaReader
 from geneweaver.genomic_parser.records import FastaRecordMetadata
 from geneweaver.pipeline.cpu_pipeline import CPUPipeline, PipelineConfig
@@ -102,6 +105,18 @@ def _filter_hits_for_profile(
         top_k=profile.top_k,
     )
     return CandidateRanker().rank(hits, config=ranking_cfg).hits
+
+
+def _is_truncated_json_line(raw_line: str, exc: json.JSONDecodeError) -> bool:
+    """Return True only when a JSONDecodeError reflects an incomplete trailing JSON object."""
+    stripped = raw_line.rstrip()
+    if not stripped.startswith("{") or stripped.endswith("}"):
+        return False
+    return exc.pos >= len(stripped) - 1 or "Unterminated string" in exc.msg
+
+
+class CheckpointCorruptionError(ValueError):
+    """Raised when a mid-file checkpoint JSONL entry is malformed or invalid."""
 
 
 @dataclass(frozen=True)
@@ -541,36 +556,94 @@ def run_batch_changeseq_evaluation(
     strict_preds_by_guide: Dict[str, Tuple[NormalizedPrediction, ...]] = {}
     relaxed_preds_by_guide: Dict[str, Tuple[NormalizedPrediction, ...]] = {}
     guide_records_by_id: Dict[str, GuideExecutionRecord] = {}
+    pred_store: Optional[DiskBackedPredictionStore] = (
+        DiskBackedPredictionStore(temp_dir=candidate_store_dir)
+        if use_disk_storage
+        else None
+    )
+    if pred_store is not None:
+        weakref.finalize(pred_store, pred_store.close)
+
+    def _record_guide_predictions(
+        gid: str,
+        str_preds: Tuple[NormalizedPrediction, ...],
+        rel_preds: Tuple[NormalizedPrediction, ...],
+    ) -> None:
+        if pred_store is not None:
+            pred_store.add_predictions("strict", gid, str_preds)
+            pred_store.add_predictions("relaxed", gid, rel_preds)
+        else:
+            strict_preds_by_guide[gid] = str_preds
+            relaxed_preds_by_guide[gid] = rel_preds
+
+    def _clear_guide_predictions(gid: str) -> None:
+        if pred_store is not None:
+            pred_store.add_predictions("strict", gid, ())
+            pred_store.add_predictions("relaxed", gid, ())
+        else:
+            strict_preds_by_guide.pop(gid, None)
+            relaxed_preds_by_guide.pop(gid, None)
 
     ckpt_file: Optional[Path] = Path(checkpoint_path).resolve() if checkpoint_path else None
     if ckpt_file is not None:
         ckpt_file.parent.mkdir(parents=True, exist_ok=True)
         if resume and ckpt_file.exists():
+            pending_corrupt: Optional[Tuple[int, Exception]] = None
             with open(ckpt_file, mode="rt", encoding="utf-8") as handle:
-                for line in handle:
+                for line_no, line in enumerate(handle, start=1):
                     raw_line = line.strip()
                     if not raw_line:
                         continue
-                    entry = json.loads(raw_line)
-                    rec_d = entry["record"]
-                    gid_saved = str(rec_d["guide_id"])
-                    guide_records_by_id[gid_saved] = GuideExecutionRecord(
-                        guide_id=gid_saved,
-                        normalized_guide_id=str(rec_d["normalized_guide_id"]),
-                        spacer_sequence=str(rec_d["spacer_sequence"]),
-                        status=str(rec_d["status"]),
-                        elapsed_seconds=float(rec_d["elapsed_seconds"]),
-                        predictions_strict_count=int(rec_d["predictions_strict_count"]),
-                        predictions_relaxed_count=int(rec_d["predictions_relaxed_count"]),
-                        scored_candidates_count=int(rec_d["scored_candidates_count"]),
-                        error_message=rec_d.get("error_message"),
-                    )
-                    strict_preds_by_guide[gid_saved] = tuple(
-                        _dict_to_pred(p) for p in entry.get("strict_predictions", ())
-                    )
-                    relaxed_preds_by_guide[gid_saved] = tuple(
-                        _dict_to_pred(p) for p in entry.get("relaxed_predictions", ())
-                    )
+                    if pending_corrupt is not None:
+                        bad_line, bad_exc = pending_corrupt
+                        raise CheckpointCorruptionError(
+                            f"Corrupt checkpoint entry at line {bad_line} in {ckpt_file}: {bad_exc}"
+                        ) from bad_exc
+                    try:
+                        entry = json.loads(raw_line)
+                    except json.JSONDecodeError as exc:
+                        if not _is_truncated_json_line(raw_line, exc):
+                            raise CheckpointCorruptionError(
+                                f"Corrupt checkpoint entry at line {line_no} in {ckpt_file}: {exc}"
+                            ) from exc
+                        pending_corrupt = (line_no, exc)
+                        continue
+
+                    try:
+                        if not isinstance(entry, dict):
+                            raise TypeError("Checkpoint line must decode to a JSON object")
+                        rec_d = entry["record"]
+                        if not isinstance(rec_d, dict):
+                            raise TypeError("Checkpoint 'record' must be a JSON object")
+                        gid_saved = str(rec_d["guide_id"])
+                        grec_saved = GuideExecutionRecord(
+                            guide_id=gid_saved,
+                            normalized_guide_id=str(rec_d["normalized_guide_id"]),
+                            spacer_sequence=str(rec_d["spacer_sequence"]),
+                            status=str(rec_d["status"]),
+                            elapsed_seconds=float(rec_d["elapsed_seconds"]),
+                            predictions_strict_count=int(rec_d["predictions_strict_count"]),
+                            predictions_relaxed_count=int(rec_d["predictions_relaxed_count"]),
+                            scored_candidates_count=int(rec_d["scored_candidates_count"]),
+                            error_message=rec_d.get("error_message"),
+                        )
+                        raw_strict = entry.get("strict_predictions", ())
+                        raw_relaxed = entry.get("relaxed_predictions", ())
+                        if not isinstance(raw_strict, (list, tuple)) or not isinstance(
+                            raw_relaxed, (list, tuple)
+                        ):
+                            raise TypeError("Checkpoint prediction lists must be JSON arrays")
+                        str_tuple = tuple(_dict_to_pred(p) for p in raw_strict)
+                        rel_tuple = tuple(_dict_to_pred(p) for p in raw_relaxed)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise CheckpointCorruptionError(
+                            f'Structurally invalid checkpoint entry at line {line_no} in {ckpt_file}: {exc}'
+                        ) from exc
+
+                    guide_records_by_id[gid_saved] = grec_saved
+                    _record_guide_predictions(gid_saved, str_tuple, rel_tuple)
+                    if pred_store is not None and line_no % 20 == 0:
+                        gc.collect()
         elif not resume and ckpt_file.exists():
             ckpt_file.unlink()
 
@@ -656,8 +729,7 @@ def run_batch_changeseq_evaluation(
                     reference_region=dataset.reference_region,
                     refseq_to_ucsc=refseq_to_ucsc,
                 )
-                strict_preds_by_guide[gid] = str_norm
-                relaxed_preds_by_guide[gid] = rel_norm
+                _record_guide_predictions(gid, str_norm, rel_norm)
                 grec = GuideExecutionRecord(
                     guide_id=gid,
                     normalized_guide_id=norm_gid,
@@ -713,6 +785,47 @@ def run_batch_changeseq_evaluation(
             shared_res.results_by_guide.clear()
         else:
             # Non-subset STRICT vs RELAXED profiles still share one FASTA read per profile
+            # and stream results through callbacks with retain_results=False.
+            relaxed_meta: Dict[str, Tuple[float, int, int]] = {}
+            relaxed_errors: Dict[str, str] = {}
+
+            def _on_relaxed_complete(gid: str, rel_res: Any) -> None:
+                guide_peak_mb = getattr(rel_res.statistics, "peak_memory_mb", 0.0)
+                if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
+                    per_guide_traced_peaks.append(float(guide_peak_mb))
+                rel_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=rel_res,
+                    fasta_records=fasta_meta_map,
+                    reference_region=dataset.reference_region,
+                    refseq_to_ucsc=refseq_to_ucsc,
+                )
+                if pred_store is not None:
+                    pred_store.add_predictions("relaxed", gid, rel_norm)
+                else:
+                    relaxed_preds_by_guide[gid] = rel_norm
+                relaxed_meta[gid] = (
+                    float(rel_res.statistics.elapsed_seconds),
+                    len(rel_norm),
+                    int(rel_res.statistics.total_scored_candidates),
+                )
+
+            def _on_relaxed_error(gid: str, exc: Exception) -> None:
+                relaxed_errors[gid] = f"{type(exc).__name__}: {exc}"
+
+            relaxed_shared = shared_runner.run(
+                guide_configs=relaxed_cfg_pairs,
+                guide_batch_size=guide_batch_size,
+                fail_fast=fail_fast,
+                cancel_check=cancel_check,
+                on_guide_complete=_on_relaxed_complete,
+                on_guide_error=_on_relaxed_error,
+                use_disk_storage=use_disk_storage,
+                candidate_store_dir=candidate_store_dir,
+                retain_results=False,
+            )
+
+            strict_pending_ids = [gid for gid in pending_guide_ids if gid not in relaxed_errors]
             strict_cfg_pairs: List[Tuple[str, PipelineConfig]] = [
                 (
                     gid,
@@ -732,24 +845,97 @@ def run_batch_changeseq_evaluation(
                         candidate_store_dir=candidate_store_dir,
                     ),
                 )
-                for gid in pending_guide_ids
+                for gid in strict_pending_ids
             ]
-            relaxed_shared = shared_runner.run(
-                guide_configs=relaxed_cfg_pairs,
-                guide_batch_size=guide_batch_size,
-                fail_fast=fail_fast,
-                cancel_check=cancel_check,
-                use_disk_storage=use_disk_storage,
-                candidate_store_dir=candidate_store_dir,
-            )
-            strict_shared = shared_runner.run(
-                guide_configs=strict_cfg_pairs,
-                guide_batch_size=guide_batch_size,
-                fail_fast=fail_fast,
-                cancel_check=cancel_check,
-                use_disk_storage=use_disk_storage,
-                candidate_store_dir=candidate_store_dir,
-            )
+
+            strict_errors: Dict[str, str] = {}
+
+            def _on_strict_complete(gid: str, str_res: Any) -> None:
+                nonlocal succeeded
+                guide_peak_mb = getattr(str_res.statistics, "peak_memory_mb", 0.0)
+                if isinstance(guide_peak_mb, (int, float)) and guide_peak_mb > 0.0:
+                    per_guide_traced_peaks.append(float(guide_peak_mb))
+                str_norm = normalize_predictions(
+                    guide_id=gid,
+                    predictions=str_res,
+                    fasta_records=fasta_meta_map,
+                    reference_region=dataset.reference_region,
+                    refseq_to_ucsc=refseq_to_ucsc,
+                )
+                if pred_store is not None:
+                    pred_store.add_predictions("strict", gid, str_norm)
+                else:
+                    strict_preds_by_guide[gid] = str_norm
+
+                rel_elapsed, rel_count, scored_count = relaxed_meta[gid]
+                spacer_20 = eligible_guides_raw[gid]
+                norm_gid = norm_id_by_guide.get(gid, gid)
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_gid,
+                    spacer_sequence=spacer_20,
+                    status="SUCCESS",
+                    elapsed_seconds=float(rel_elapsed + str_res.statistics.elapsed_seconds),
+                    predictions_strict_count=len(str_norm),
+                    predictions_relaxed_count=rel_count,
+                    scored_candidates_count=scored_count,
+                )
+                guide_records_by_id[gid] = grec
+                if ckpt_file is not None:
+                    rel_for_ckpt: Sequence[NormalizedPrediction] = (
+                        list(pred_store.iter_guide_predictions("relaxed", gid))
+                        if pred_store is not None
+                        else relaxed_preds_by_guide[gid]
+                    )
+                    _append_checkpoint(grec, str_norm, rel_for_ckpt)
+                succeeded += 1
+                if progress_callback is not None:
+                    progress_callback(guide_index_map[gid], total_guides, gid, "SUCCESS")
+
+            def _on_strict_error(gid: str, exc: Exception) -> None:
+                strict_errors[gid] = f"{type(exc).__name__}: {exc}"
+
+            try:
+                strict_shared = shared_runner.run(
+                    guide_configs=strict_cfg_pairs,
+                    guide_batch_size=guide_batch_size,
+                    fail_fast=fail_fast,
+                    cancel_check=cancel_check,
+                    on_guide_complete=_on_strict_complete,
+                    on_guide_error=_on_strict_error,
+                    use_disk_storage=use_disk_storage,
+                    candidate_store_dir=candidate_store_dir,
+                    retain_results=False,
+                )
+            except BaseException:
+                for gid in pending_guide_ids:
+                    if gid not in guide_records_by_id or guide_records_by_id[gid].status != "SUCCESS":
+                        _clear_guide_predictions(gid)
+                raise
+
+            for gid in pending_guide_ids:
+                if gid in guide_records_by_id:
+                    continue
+                _clear_guide_predictions(gid)
+                err_msg = (
+                    relaxed_errors.get(gid)
+                    or strict_errors.get(gid)
+                    or "Shared scan execution failed"
+                )
+                grec = GuideExecutionRecord(
+                    guide_id=gid,
+                    normalized_guide_id=norm_id_by_guide.get(gid, gid),
+                    spacer_sequence=eligible_guides_raw[gid],
+                    status="FAILED",
+                    elapsed_seconds=0.0,
+                    error_message=err_msg,
+                )
+                guide_records_by_id[gid] = grec
+                _append_checkpoint(grec, (), ())
+                failed += 1
+                if progress_callback is not None:
+                    progress_callback(guide_index_map[gid], total_guides, gid, "FAILED")
+
             shared_telemetry_dict = {
                 "relaxed_pass": relaxed_shared.telemetry.to_dict(),
                 "strict_pass": strict_shared.telemetry.to_dict(),
@@ -758,59 +944,11 @@ def run_batch_changeseq_evaluation(
                     + strict_shared.telemetry.fasta_read_count
                 ),
             }
-            for gid in pending_guide_ids:
-                spacer_20 = eligible_guides_raw[gid]
-                norm_gid = norm_id_by_guide.get(gid, gid)
-                err_msg = relaxed_shared.errors_by_guide.get(gid) or strict_shared.errors_by_guide.get(gid)
-                if err_msg is not None or gid not in relaxed_shared.results_by_guide or gid not in strict_shared.results_by_guide:
-                    grec = GuideExecutionRecord(
-                        guide_id=gid,
-                        normalized_guide_id=norm_gid,
-                        spacer_sequence=spacer_20,
-                        status="FAILED",
-                        elapsed_seconds=0.0,
-                        error_message=err_msg or "Shared scan execution failed",
-                    )
-                    guide_records_by_id[gid] = grec
-                    _append_checkpoint(grec, (), ())
-                    failed += 1
-                    if progress_callback is not None:
-                        progress_callback(guide_index_map[gid], total_guides, gid, "FAILED")
-                    continue
-
-                rel_res = relaxed_shared.results_by_guide[gid]
-                str_res = strict_shared.results_by_guide[gid]
-                rel_norm = normalize_predictions(
-                    guide_id=gid,
-                    predictions=rel_res,
-                    fasta_records=fasta_meta_map,
-                    reference_region=dataset.reference_region,
-                    refseq_to_ucsc=refseq_to_ucsc,
-                )
-                str_norm = normalize_predictions(
-                    guide_id=gid,
-                    predictions=str_res,
-                    fasta_records=fasta_meta_map,
-                    reference_region=dataset.reference_region,
-                    refseq_to_ucsc=refseq_to_ucsc,
-                )
-                strict_preds_by_guide[gid] = str_norm
-                relaxed_preds_by_guide[gid] = rel_norm
-                grec = GuideExecutionRecord(
-                    guide_id=gid,
-                    normalized_guide_id=norm_gid,
-                    spacer_sequence=spacer_20,
-                    status="SUCCESS",
-                    elapsed_seconds=float(rel_res.statistics.elapsed_seconds + str_res.statistics.elapsed_seconds),
-                    predictions_strict_count=len(str_norm),
-                    predictions_relaxed_count=len(rel_norm),
-                    scored_candidates_count=rel_res.statistics.total_scored_candidates,
-                )
-                guide_records_by_id[gid] = grec
-                _append_checkpoint(grec, str_norm, rel_norm)
-                succeeded += 1
-                if progress_callback is not None:
-                    progress_callback(guide_index_map[gid], total_guides, gid, "SUCCESS")
+            for tel in (relaxed_shared.telemetry, strict_shared.telemetry):
+                if tel.peak_rss_mb is not None:
+                    peak_rss = tel.peak_rss_mb if peak_rss is None else max(peak_rss, tel.peak_rss_mb)
+            relaxed_shared.results_by_guide.clear()
+            strict_shared.results_by_guide.clear()
     else:
         for idx, gid in enumerate(selected_guide_ids, start=1):
             if gid in guide_records_by_id:
@@ -897,8 +1035,7 @@ def run_batch_changeseq_evaluation(
                     )
                     del strict_res
 
-                strict_preds_by_guide[gid] = str_norm
-                relaxed_preds_by_guide[gid] = rel_norm
+                _record_guide_predictions(gid, str_norm, rel_norm)
                 del relaxed_res
 
                 g_elapsed = time.perf_counter() - g_start
@@ -947,18 +1084,37 @@ def run_batch_changeseq_evaluation(
     guide_records = [guide_records_by_id[gid] for gid in selected_guide_ids]
 
     evaluated_scope = selected_guide_ids if guide_ids is not None else None
-    strict_comparison = compare_predictions(
-        dataset=dataset,
-        predictions_by_guide=strict_preds_by_guide,
-        profile=strict_profile,
-        guide_ids=evaluated_scope,
-    )
-    relaxed_comparison = compare_predictions(
-        dataset=dataset,
-        predictions_by_guide=relaxed_preds_by_guide,
-        profile=relaxed_profile,
-        guide_ids=evaluated_scope,
-    )
+    if pred_store is not None:
+        strict_comparison = compare_predictions_from_store(
+            dataset=dataset,
+            pred_store=pred_store,
+            profile_key="strict",
+            profile=strict_profile,
+            guide_ids=evaluated_scope,
+            retain_predictions_in_memory=False,
+        )
+        relaxed_comparison = compare_predictions_from_store(
+            dataset=dataset,
+            pred_store=pred_store,
+            profile_key="relaxed",
+            profile=relaxed_profile,
+            guide_ids=evaluated_scope,
+            retain_predictions_in_memory=False,
+        )
+        pred_store.close()
+    else:
+        strict_comparison = compare_predictions(
+            dataset=dataset,
+            predictions_by_guide=strict_preds_by_guide,
+            profile=strict_profile,
+            guide_ids=evaluated_scope,
+        )
+        relaxed_comparison = compare_predictions(
+            dataset=dataset,
+            predictions_by_guide=relaxed_preds_by_guide,
+            profile=relaxed_profile,
+            guide_ids=evaluated_scope,
+        )
 
     strict_report = compute_evaluation_metrics(strict_comparison)
     relaxed_report = compute_evaluation_metrics(relaxed_comparison)

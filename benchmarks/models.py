@@ -441,3 +441,29 @@ class BenchmarkSuiteReport:
             "aggregated_results": [r.to_dict() for r in self.aggregated_results],
             "raw_runs": [r.to_dict() for r in self.raw_runs],
         }
+
+
+def candidate_hit_signature(hit: Any) -> Tuple[Any, ...]:
+    """Builds a deterministic value-based comparison signature for a ScoredCandidateHit.
+
+    Uses ValidatedCandidateHit and ScoredCandidateHit fields without relying on
+    object identities or non-existent RawCandidateHit attributes.
+    """
+    vc = hit.candidate
+    mm = hit.mismatch_analysis
+    return (
+        vc.chromosome,
+        int(vc.protospacer_start),
+        int(vc.protospacer_end),
+        int(vc.pam_start),
+        int(vc.pam_end),
+        vc.strand.value,
+        vc.target_sequence,
+        vc.pam_sequence,
+        bool(vc.is_valid_pam),
+        bool(vc.is_canonical_pam),
+        int(mm.total_mismatches),
+        int(mm.seed_mismatches),
+        round(float(hit.raw_score), 6),
+        round(float(hit.score), 6),
+    )

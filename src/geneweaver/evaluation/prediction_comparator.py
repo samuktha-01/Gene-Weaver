@@ -238,19 +238,16 @@ def normalize_predictions(
     return tuple(out)
 
 
-def compare_predictions(
+def _partition_experimental_records(
     dataset: ChangeSeqDataset,
-    predictions_by_guide: Mapping[str, Sequence[NormalizedPrediction]],
     profile: EvaluationProfile,
     guide_ids: Optional[Iterable[str]] = None,
-) -> ComparisonResult:
-    """Matches normalized GeneWeaver predictions against CHANGE-seq recoverable records.
-
-    Matching uses `(guide_id, chromosome_ucsc, full_start_1based, full_end_1based, strand)`
-    and verifies `target_sequence` equality. Records outside `profile`, outside `guide_ids`
-    (when provided), or structurally invalid (bulges, corrupted `#NAME?`, boundary overlaps,
-    out-of-region) are tracked separately and never counted in the missed-site denominator.
-    """
+) -> Tuple[
+    List[NormalizedChangeSeqRecord],
+    List[NormalizedChangeSeqRecord],
+    Counter,
+]:
+    """Partitions dataset records into recoverable, out-of-profile, and structural exclusions."""
     guide_filter = set(guide_ids) if guide_ids is not None else None
     recoverable: List[NormalizedChangeSeqRecord] = []
     out_of_profile: List[NormalizedChangeSeqRecord] = []
@@ -267,6 +264,28 @@ def compare_predictions(
             recoverable.append(rec)
         else:
             out_of_profile.append(rec)
+
+    return recoverable, out_of_profile, excluded_counts
+
+
+def compare_predictions(
+    dataset: ChangeSeqDataset,
+    predictions_by_guide: Mapping[str, Sequence[NormalizedPrediction]],
+    profile: EvaluationProfile,
+    guide_ids: Optional[Iterable[str]] = None,
+) -> ComparisonResult:
+    """Matches normalized GeneWeaver predictions against CHANGE-seq recoverable records.
+
+    Matching uses `(guide_id, chromosome_ucsc, full_start_1based, full_end_1based, strand)`
+    and verifies `target_sequence` equality. Records outside `profile`, outside `guide_ids`
+    (when provided), or structurally invalid (bulges, corrupted `#NAME?`, boundary overlaps,
+    out-of-region) are tracked separately and never counted in the missed-site denominator.
+    """
+    recoverable, out_of_profile, excluded_counts = _partition_experimental_records(
+        dataset=dataset,
+        profile=profile,
+        guide_ids=guide_ids,
+    )
 
     # Index predictions by 5-tuple coordinate key (keep highest-ranked if duplicates exist)
     pred_index: Dict[Tuple[str, str, int, int, str], NormalizedPrediction] = {}
@@ -290,6 +309,65 @@ def compare_predictions(
         else:
             discrepancies.append(SequenceDiscrepancy(experimental=exp_rec, prediction=pred))
             missed.append(exp_rec)
+
+    return ComparisonResult(
+        profile=profile,
+        total_experimental_records=dataset.total_records,
+        recoverable_records=tuple(recoverable),
+        excluded_out_of_profile_records=tuple(out_of_profile),
+        excluded_structural_counts=dict(excluded_counts),
+        matched_pairs=tuple(matched),
+        missed_records=tuple(missed),
+        sequence_discrepancies=tuple(discrepancies),
+        predictions_by_guide=stored_preds,
+    )
+
+
+def compare_predictions_from_store(
+    dataset: ChangeSeqDataset,
+    pred_store: Any,
+    profile_key: str,
+    profile: EvaluationProfile,
+    guide_ids: Optional[Iterable[str]] = None,
+    retain_predictions_in_memory: bool = False,
+) -> ComparisonResult:
+    """Out-of-core comparison against a DiskBackedPredictionStore.
+
+    Queries SQLite per recoverable experimental coordinate key instead of
+    retaining all predictions across all guides in RAM.
+    """
+    recoverable, out_of_profile, excluded_counts = _partition_experimental_records(
+        dataset=dataset,
+        profile=profile,
+        guide_ids=guide_ids,
+    )
+
+    matched: List[MatchedSitePair] = []
+    missed: List[NormalizedChangeSeqRecord] = []
+    discrepancies: List[SequenceDiscrepancy] = []
+
+    for exp_rec in recoverable:
+        gid, chrom, start_1b, end_1b, strand = exp_rec.site_key.coordinate_key
+        pred = pred_store.get_best_match(
+            profile_key=profile_key,
+            guide_id=gid,
+            chromosome_ucsc=chrom,
+            start_1based=start_1b,
+            end_1based=end_1b,
+            strand=strand,
+        )
+        if pred is None:
+            missed.append(exp_rec)
+        elif pred.target_sequence == exp_rec.target_sequence:
+            matched.append(MatchedSitePair(experimental=exp_rec, prediction=pred))
+        else:
+            discrepancies.append(SequenceDiscrepancy(experimental=exp_rec, prediction=pred))
+            missed.append(exp_rec)
+
+    stored_preds: Dict[str, Tuple[NormalizedPrediction, ...]] = {}
+    if retain_predictions_in_memory:
+        for gid in pred_store.guide_ids(profile_key):
+            stored_preds[gid] = tuple(pred_store.iter_guide_predictions(profile_key, gid))
 
     return ComparisonResult(
         profile=profile,
